@@ -13,6 +13,7 @@ from __future__ import annotations
 import os
 import platform
 import queue
+import re
 import sys
 import tempfile
 import threading
@@ -31,10 +32,11 @@ from PySide6.QtCore import (
     Qt,
     Signal,
 )
-from PySide6.QtGui import QColor, QImage, QPainter, QPen, QPixmap
+from PySide6.QtGui import QColor, QIcon, QImage, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
+    QColorDialog,
     QComboBox,
     QDialog,
     QFileDialog,
@@ -106,6 +108,8 @@ POPUP_LIVE_SCROLL_HEIGHT = 700
 
 MAPPER_PREVIEW_SIZE = 100
 THUMBNAIL_SIZE = (640, 640)
+
+BACKGROUND_MODES = {"None": "none", "Blur": "blur", "Solid color": "color", "Image": "image", "Video": "video"}
 
 
 # ─── Simple view ─────────────────────────────────────────────────────────
@@ -314,6 +318,12 @@ def save_switch_states():
         "forehead_height": modules.globals.forehead_height,
         "capture_resolution": list(modules.globals.capture_resolution),
         "det_size": modules.globals.det_size,
+        "background_mode": modules.globals.background_mode,
+        "background_image_path": modules.globals.background_image_path,
+        "background_video_path": modules.globals.background_video_path,
+        "background_precise": modules.globals.background_precise,
+        "background_blur": modules.globals.background_blur,
+        "background_color": modules.globals.background_color,
     }
     try:
         with open("switch_states.json", "w") as f:
@@ -360,6 +370,30 @@ def load_switch_states():
                 pass
         if state.get("det_size") in (160, 320, 640):
             modules.globals.det_size = int(state["det_size"])
+        image = state.get("background_image_path")
+        if isinstance(image, str) and os.path.isfile(image):
+            modules.globals.background_image_path = image
+        video = state.get("background_video_path")
+        if isinstance(video, str) and os.path.isfile(video):
+            modules.globals.background_video_path = video
+        modules.globals.background_precise = state.get("background_precise") is True
+        blur = state.get("background_blur")
+        if type(blur) is int and 0 <= blur <= 100:
+            modules.globals.background_blur = blur
+        color = state.get("background_color")
+        if isinstance(color, str) and re.fullmatch(r"#[0-9a-fA-F]{6}", color):
+            modules.globals.background_color = color
+        mode = state.get("background_mode")
+        if mode == "green":  # Name used before the colour became selectable
+            mode = "color"
+        if mode not in BACKGROUND_MODES.values() or (
+            mode == "image" and not modules.globals.background_image_path
+        ) or (
+            mode == "video" and not modules.globals.background_video_path
+        ):
+            mode = "none"
+        modules.globals.background_mode = mode
+        modules.globals.fp_ui["background"] = mode != "none"
     except FileNotFoundError:
         pass
     except (OSError, json.JSONDecodeError):
@@ -561,6 +595,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(self._build_swapper_card())
         layout.addWidget(self._build_enhancer_card())
         layout.addWidget(self._build_masking_card())
+        layout.addWidget(self._build_background_card())
         layout.addWidget(self._build_action_card())
         layout.addWidget(self._build_camera_card())
 
@@ -738,6 +773,70 @@ class MainWindow(QMainWindow):
         )
         self.s_forehead.sliderReleased.connect(save_switch_states)
         return card
+
+    def _build_background_card(self) -> QGroupBox:
+        card = QGroupBox(_("Background"))
+        card_layout = QVBoxLayout(card)
+        layout = QHBoxLayout()
+        card_layout.addLayout(layout)
+        label = QLabel(_("Replace with"))
+        label.setMinimumWidth(85)
+        layout.addWidget(label)
+        self.cb_background = _ComboBox()
+        label.setBuddy(self.cb_background)
+        for text, mode in BACKGROUND_MODES.items():
+            self.cb_background.addItem(_(text), mode)
+        self.cb_background.setCurrentIndex(
+            self.cb_background.findData(modules.globals.background_mode)
+        )
+        self.cb_background.setToolTip(_("Replace what is behind the people in the picture"))
+        self.cb_background.currentIndexChanged.connect(self._on_background_change)
+        layout.addWidget(self.cb_background, 1)
+        self.btn_background = QPushButton(_("Select an image"))
+        self.btn_background.setToolTip(
+            modules.globals.background_image_path or _("Choose the background image")
+        )
+        self.btn_background.clicked.connect(self._on_select_background)
+        layout.addWidget(self.btn_background, 1)
+        self.btn_background_video = QPushButton(_("Select a video"))
+        self.btn_background_video.setToolTip(
+            modules.globals.background_video_path or _("Choose the background video")
+        )
+        self.btn_background_video.clicked.connect(self._on_select_background_video)
+        layout.addWidget(self.btn_background_video, 1)
+        self.btn_background_color = QPushButton(_("Select a color"))
+        self.btn_background_color.setToolTip(_("Choose the background color"))
+        self.btn_background_color.clicked.connect(self._on_select_background_color)
+        layout.addWidget(self.btn_background_color, 1)
+        self.background_blur_row = QWidget()
+        row_layout = QVBoxLayout(self.background_blur_row)
+        row_layout.setContentsMargins(0, 0, 0, 0)
+        card_layout.addWidget(self.background_blur_row)
+        self.s_background_blur = self._add_slider(
+            row_layout, "Strength", 100, modules.globals.background_blur,
+            self._on_background_blur_change, "How strongly the background is blurred",
+        )
+        self.s_background_blur.sliderReleased.connect(save_switch_states)
+        self.sw_background_precise = self._switch(
+            "background_precise", "Precise cutout",
+            "Larger model that keeps more of the person (arms, clothing), but is slower",
+        )
+        self.sw_background_precise.toggled.connect(self._schedule_preview)
+        card_layout.addWidget(self.sw_background_precise)
+        self._show_background_options()
+        return card
+
+    def _show_background_options(self) -> None:
+        """Only show the setting that belongs to the selected mode."""
+        mode = modules.globals.background_mode
+        self.btn_background.setVisible(mode == "image")
+        self.btn_background_video.setVisible(mode == "video")
+        self.btn_background_color.setVisible(mode == "color")
+        self.background_blur_row.setVisible(mode == "blur")
+        self.sw_background_precise.setVisible(mode != "none")
+        swatch = QPixmap(16, 16)
+        swatch.fill(QColor(modules.globals.background_color))
+        self.btn_background_color.setIcon(QIcon(swatch))
 
     def _build_action_card(self) -> QGroupBox:
         card = QGroupBox(_("Video Swapping"))
@@ -1007,6 +1106,74 @@ class MainWindow(QMainWindow):
         if selected:
             _update_tumbler(selected, True)
         save_switch_states()
+
+    def _on_background_change(self, _index: int) -> None:
+        mode = self.cb_background.currentData()
+        select = None
+        if mode == "image" and not modules.globals.background_image_path:
+            select = self._on_select_background
+        elif mode == "video" and not modules.globals.background_video_path:
+            select = self._on_select_background_video
+        if select is not None:
+            if not select():
+                # Cancelled: show the mode that is still active.
+                self.cb_background.setCurrentIndex(
+                    self.cb_background.findData(modules.globals.background_mode)
+                )
+            return
+        self._set_background_mode(mode)
+
+    def _on_select_background(self) -> bool:
+        path, _filter = QFileDialog.getOpenFileName(
+            self, _("Select a background image"),
+            os.path.dirname(modules.globals.background_image_path or ""), _IMAGE_FILE_FILTER,
+        )
+        if not path:
+            return False
+        if imread_unicode(path) is None:
+            self.set_status(_("Could not read background image"))
+            return False
+        modules.globals.background_image_path = path
+        self.btn_background.setToolTip(path)
+        self._set_background_mode("image")
+        return True
+
+    def _on_select_background_video(self) -> bool:
+        path, _filter = QFileDialog.getOpenFileName(
+            self, _("Select a background video"),
+            os.path.dirname(modules.globals.background_video_path or ""), _VIDEO_FILE_FILTER,
+        )
+        if not path:
+            return False
+        if render_video_preview(path, (64, 64)) is None:
+            self.set_status(_("Could not read background video"))
+            return False
+        modules.globals.background_video_path = path
+        self.btn_background_video.setToolTip(path)
+        self._set_background_mode("video")
+        return True
+
+    def _on_select_background_color(self) -> None:
+        color = QColorDialog.getColor(
+            QColor(modules.globals.background_color), self, _("Select a background color")
+        )
+        if color.isValid():
+            modules.globals.background_color = color.name()
+            self._set_background_mode("color")
+
+    def _on_background_blur_change(self, percent: int) -> None:
+        modules.globals.background_blur = percent
+        if not self.s_background_blur.isSliderDown():
+            save_switch_states()
+
+    def _set_background_mode(self, mode: str) -> None:
+        modules.globals.background_mode = mode
+        self.cb_background.blockSignals(True)
+        self.cb_background.setCurrentIndex(self.cb_background.findData(mode))
+        self.cb_background.blockSignals(False)
+        self._show_background_options()
+        _update_tumbler("background", mode != "none")
+        self._schedule_preview()
 
     def _on_transparency_change(self, value: float) -> None:
         modules.globals.opacity = value

@@ -62,6 +62,14 @@ opacity: float = 1.0              # Blend factor for the swapped face (0.0-1.0)
 sharpness: float = 0.0            # Sharpness enhancement for swapped face (0.0-1.0+)
 forehead_height: float = 1.0      # Fraction of forehead to swap (1 = adjustment off)
 
+# Background Options ("none", "blur", "color", "image" or "video")
+background_mode: str = "none"
+background_precise: bool = False      # Larger, slower matting model
+background_blur: int = 50             # Blur strength (0-100)
+background_color: str = "#00ff00"     # Solid colour, green screen by default
+background_image_path: str | None = None
+background_video_path: str | None = None
+
 # Mouth Mask Options
 mouth_mask: bool = False           # Enable mouth area masking/pasting
 show_mouth_mask_box: bool = False  # Visualize the mouth mask area (for debugging)

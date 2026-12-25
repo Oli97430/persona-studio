@@ -1,0 +1,306 @@
+"""Background replacement, with the matting model stubbed out."""
+import json
+import os
+import tempfile
+import unittest
+from unittest.mock import patch
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+import cv2
+import numpy as np
+from PySide6.QtWidgets import QApplication
+
+import modules.globals as settings
+from modules import ui
+from modules.processors.frame import background
+
+
+def fake_infer(session, rgb, state):
+    """Left half is a person, right half is background."""
+    alpha = np.zeros((1, 1) + rgb.shape[2:], np.float32)
+    alpha[..., : rgb.shape[3] // 2] = 1.0
+    fake_infer.states.append(float(state[0].flat[0]))
+    return rgb.copy(), alpha, [tensor + 1 for tensor in state]
+
+
+class BackgroundTest(unittest.TestCase):
+    def setUp(self):
+        fake_infer.states = []
+        self.enterContext(patch.object(background, "_infer", fake_infer))
+        self.enterContext(patch.object(background, "create_onnx_session", side_effect=lambda path: path))
+        self.enterContext(patch.object(background, "MATTING_SESSION", None))
+        self.enterContext(patch.object(background, "_RETRY_AT", {}))
+        self.enterContext(patch.object(background, "_GPU_FAILED", False))
+        self.enterContext(patch.object(background, "_LAST_ERROR", None))
+        self.obtain = self.enterContext(patch.object(background, "_obtain_model", side_effect=lambda name: name))
+        self.enterContext(patch.object(background, "PREVIOUS_FRAME_RESULT", None))
+        self.enterContext(patch.object(background, "_IMAGE_CACHE", None))
+        self.enterContext(patch.object(background, "update_status"))
+        self.enterContext(patch.multiple(settings, background_mode="none", background_image_path=None,
+                                         background_video_path=None, background_precise=False,
+                                         background_blur=50, background_color="#00ff00"))
+        self.frame = np.full((120, 200, 3), 90, np.uint8)
+        self.frame[:, 100:] = (10, 20, 200)
+
+    def test_none_leaves_the_frame_alone(self):
+        self.assertIs(background.process_frame(None, self.frame), self.frame)
+        self.assertEqual(fake_infer.states, [])
+
+    def test_chosen_color_replaces_only_the_background(self):
+        settings.background_mode = "color"
+        settings.background_color = "#0a80ff"
+        result = background.process_frame(None, self.frame, target_face=None)
+        np.testing.assert_array_equal(result[:, :95], self.frame[:, :95])
+        self.assertTrue((result[:, 105:] == (255, 128, 10)).all())
+
+    def test_large_frames_keep_their_size_and_detail(self):
+        settings.background_mode = "color"
+        frame = np.random.default_rng(0).integers(0, 255, (1080, 1920, 3), np.uint8)
+        result = background.process_frame(None, frame)
+        self.assertEqual(result.shape, frame.shape)
+        np.testing.assert_array_equal(result[:, :950], frame[:, :950])
+
+    def test_blur_does_not_leak_the_person(self):
+        settings.background_mode = "blur"
+        result = background.process_frame(None, self.frame)
+        np.testing.assert_allclose(result[:, 110:], self.frame[:, 110:], atol=3)
+
+    def test_image_fills_the_frame_and_missing_image_never_exposes_the_room(self):
+        settings.background_mode = "image"
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "plage_é.png")
+            cv2.imencode(".png", np.full((50, 300, 3), 77, np.uint8))[1].tofile(path)
+            settings.background_image_path = path
+            self.assertTrue((background.process_frame(None, self.frame)[:, 105:] == 77).all())
+        with patch.object(background, "_blurred_background", return_value=np.zeros_like(self.frame)) as blur:
+            background.process_frame(None, self.frame)
+        blur.assert_called_once()
+
+    def test_switching_model_restarts_the_recurrent_state(self):
+        settings.background_mode = "color"
+        background.process_frame(None, self.frame)
+        settings.background_precise = True
+        background.process_frame(None, self.frame)
+        self.assertEqual(fake_infer.states, [0, 1, 2, 0, 1, 2])
+        self.assertEqual(background.MATTING_SESSION[0], background.PRECISE_MODEL)
+
+    def test_missing_precise_model_falls_back_to_the_fast_one(self):
+        settings.background_mode, settings.background_precise = "color", True
+        self.obtain.side_effect = lambda name: name if name == background.FAST_MODEL else None
+        for _ in range(2):
+            result = background.process_frame(None, self.frame)
+        self.assertTrue((result[:, 105:] == (0, 255, 0)).all())
+        self.assertEqual(background.create_onnx_session.call_count, 1)
+        background.update_status.assert_called_once()
+
+    def test_gpu_failure_uses_the_cpu_from_then_on(self):
+        settings.background_mode = "color"
+        with patch.object(background.gpu, "is_supported", return_value=True), \
+                patch.object(background.gpu, "composite", side_effect=RuntimeError("out of memory")) as composite:
+            for _ in range(3):
+                result = background.process_frame(None, self.frame)
+                self.assertTrue((result[:, 105:] == (0, 255, 0)).all())
+        composite.assert_called_once()
+
+    @unittest.skipUnless(background.gpu.HAS_CUDA, "needs a CUDA GPU")
+    def test_gpu_and_cpu_give_the_same_picture(self):
+        import torch
+
+        def fake_infer_gpu(session, rgb, state):
+            foreground, alpha, state = fake_infer(session, rgb.cpu().numpy(), state)
+            return torch.from_numpy(foreground).cuda(), torch.from_numpy(alpha).cuda(), state
+
+        noise = np.random.default_rng(0).integers(0, 255, (54, 96, 3), np.uint8)
+        frame = cv2.resize(noise, (1920, 1080), interpolation=cv2.INTER_CUBIC)
+        for mode in ("color", "blur"):
+            settings.background_mode = mode
+            results = []
+            for on_gpu in (False, True):
+                with patch.object(background.gpu, "is_supported", return_value=on_gpu), \
+                        patch.object(background, "_infer_gpu", fake_infer_gpu):
+                    results.append(background.process_frame(None, frame).astype(int))
+            self.assertFalse(background._GPU_FAILED)
+            self.assertLess(np.abs(results[0] - results[1]).mean(), 1.0)
+
+    def _make_video(self, frames=10, fps=10):
+        """Frame n is a flat grey of level 20 * n + 10."""
+        folder = self.enterContext(tempfile.TemporaryDirectory(ignore_cleanup_errors=True))
+        path = os.path.join(folder, "forêt.mkv")
+        ascii_path = os.path.join(folder, "v.avi")
+        writer = cv2.VideoWriter(ascii_path, cv2.VideoWriter_fourcc(*"MJPG"), fps, (64, 48))
+        for n in range(frames):
+            writer.write(np.full((48, 64, 3), 20 * n + 10, np.uint8))
+        writer.release()
+        os.replace(ascii_path, path)
+        settings.background_mode, settings.background_video_path = "video", path
+        for name in ("_LIVE_VIDEO", "_EXPORT_VIDEO"):
+            self.enterContext(patch.object(background, name, None))
+            self.addCleanup(lambda n=name: getattr(background, n) and getattr(background, n).close())
+        return path
+
+    @staticmethod
+    def _shown(result):
+        return round((float(result[:, 110:].mean()) - 10) / 20)
+
+    def test_video_export_keeps_real_speed_loops_and_restarts(self):
+        self._make_video(frames=10, fps=10)
+        for _ in range(2):
+            background.PREVIOUS_FRAME_RESULT = None  # What the export does before each video
+            with patch.object(background, "detect_fps", return_value=20.0):
+                shown = [self._shown(background.process_frame(None, self.frame, target_face=None))
+                         for _ in range(44)]
+            # 20 fps target, 10 fps background: each frame shows twice.
+            self.assertEqual(shown, [n // 2 % 10 for n in range(44)])
+
+    def test_video_export_accepts_frames_out_of_order(self):
+        self._make_video(frames=10, fps=10)
+        with patch.object(background, "detect_fps", return_value=10.0):
+            background._start_export()
+        order = [2, 0, 1, 5, 3, 4, 7, 6]
+        shown = {n: self._shown(background.replace_background(self.frame, False, n)) for n in order}
+        self.assertEqual(shown[2], 2)
+        self.assertEqual([shown[n] for n in (5, 7)], [5, 7])
+        self.assertTrue(all(abs(shown[n] - n) <= 2 for n in order), shown)
+
+    def test_live_video_follows_the_clock_and_survives_a_pause(self):
+        self._make_video(frames=10, fps=10)
+        with patch.object(background.time, "monotonic") as clock:
+            shown = []
+            for now in (100.0, 100.05, 100.1, 100.3, 500.0, 500.1):
+                clock.return_value = now
+                shown.append(self._shown(background.process_frame(None, self.frame)))
+        self.assertEqual(shown, [0, 0, 1, 3, 4, 5])
+
+    def test_missing_video_is_blurred(self):
+        settings.background_mode, settings.background_video_path = "video", "gone.mp4"
+        with patch.object(background, "_blurred_background", return_value=np.zeros_like(self.frame)) as blur:
+            background.process_frame(None, self.frame)
+        self.assertEqual(blur.call_args.args[2], 100)
+
+    def test_state_is_carried_over_then_reset_on_a_scene_cut(self):
+        settings.background_mode = "color"
+        background.process_frame(None, self.frame)
+        background.process_frame(None, self.frame)
+        self.assertEqual(fake_infer.states, [0, 1, 2, 3])
+        background.process_frame(None, 255 - self.frame)
+        self.assertEqual(fake_infer.states[4:], [0, 1, 2])
+
+    def test_blur_strength_changes_the_blur(self):
+        settings.background_mode = "blur"
+        self.frame[:, 100:] = np.random.default_rng(0).integers(0, 255, (120, 100, 3), np.uint8)
+        spread = []
+        for settings.background_blur in (0, 50, 100):
+            spread.append(background.process_frame(None, self.frame)[20:100, 120:180].std())
+        self.assertGreater(spread[0], spread[1])
+        self.assertGreater(spread[1], spread[2])
+
+    def test_any_failure_blurs_the_whole_frame(self):
+        room = np.random.default_rng(0).integers(0, 255, (120, 200, 3), np.uint8)
+        settings.background_blur = 0  # The fallback must not follow this setting
+        for mode in ("blur", "color", "image"):
+            for broken in ("_infer", "matte", "_composite"):
+                settings.background_mode = mode
+                with patch.object(background, broken, side_effect=RuntimeError("boom")):
+                    result = background.process_frame(None, room)
+                self.assertEqual(result.shape, room.shape)
+                self.assertLess(result.std(), room.std() / 5)
+
+
+class BackgroundUITest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        previous = os.getcwd()
+        os.chdir(folder)
+        self.addCleanup(os.chdir, previous)
+        self.enterContext(patch.multiple(
+            settings, background_mode="none", background_image_path=None,
+            background_video_path=None, background_precise=False,
+            background_blur=50, background_color="#00ff00", fp_ui=dict(settings.fp_ui)))
+        self.enterContext(patch.object(ui, "get_available_cameras", return_value=([], ["None"])))
+        self.window = ui.MainWindow(lambda: None, lambda: None)
+        self.addCleanup(self.window.deleteLater)
+
+    def test_choice_is_applied_and_saved(self):
+        self.window.cb_background.setCurrentText("Blur")
+        self.assertEqual(settings.background_mode, "blur")
+        self.assertTrue(settings.fp_ui["background"])
+        with open("switch_states.json") as f:
+            self.assertEqual(json.load(f)["background_mode"], "blur")
+        self.window.cb_background.setCurrentText("None")
+        self.assertFalse(settings.fp_ui["background"])
+
+    def test_only_the_relevant_setting_is_shown(self):
+        widgets = {"image": self.window.btn_background, "color": self.window.btn_background_color,
+                   "video": self.window.btn_background_video,
+                   "blur": self.window.background_blur_row}
+        for mode in ("none", "blur", "color", "image", "video"):
+            self.window._set_background_mode(mode)
+            for name, widget in widgets.items():
+                self.assertEqual(widget.isHidden(), name != mode, (mode, name))
+
+    def test_color_and_strength_survive_a_restart(self):
+        with patch.object(ui.QColorDialog, "getColor", return_value=ui.QColor("#123456")):
+            self.window._on_select_background_color()
+        self.window.s_background_blur.setValue(80)
+        settings.background_color, settings.background_blur = "#00ff00", 50
+        ui.load_switch_states()
+        self.assertEqual((settings.background_color, settings.background_blur), ("#123456", 80))
+        self.assertEqual(settings.background_mode, "color")
+
+    def test_precise_option_is_saved_and_hidden_when_off(self):
+        self.assertTrue(self.window.sw_background_precise.isHidden())
+        self.window.cb_background.setCurrentText("Blur")
+        self.assertFalse(self.window.sw_background_precise.isHidden())
+        self.window.sw_background_precise.setChecked(True)
+        settings.background_precise = False
+        ui.load_switch_states()
+        self.assertTrue(settings.background_precise)
+
+    def test_cancelling_the_color_picker_changes_nothing(self):
+        with patch.object(ui.QColorDialog, "getColor", return_value=ui.QColor()):
+            self.window._on_select_background_color()
+        self.assertEqual((settings.background_mode, settings.background_color), ("none", "#00ff00"))
+
+    def test_invalid_saved_values_are_ignored_and_old_green_is_migrated(self):
+        with open("switch_states.json", "w") as f:
+            json.dump({"background_mode": "green", "background_color": "red", "background_blur": 900}, f)
+        ui.load_switch_states()
+        self.assertEqual((settings.background_mode, settings.background_color, settings.background_blur),
+                         ("color", "#00ff00", 50))
+
+    def test_cancelling_the_image_picker_keeps_the_previous_mode(self):
+        self.window.cb_background.setCurrentText("Blur")
+        with patch.object(ui.QFileDialog, "getOpenFileName", return_value=("", "")):
+            self.window.cb_background.setCurrentText("Image")
+            self.assertEqual(settings.background_mode, "blur")
+            self.window.cb_background.setCurrentText("Video")
+        self.assertEqual(settings.background_mode, "blur")
+        self.assertEqual(self.window.cb_background.currentText(), "Blur")
+
+    def test_saved_image_that_disappeared_turns_the_mode_off(self):
+        with open("switch_states.json", "w") as f:
+            json.dump({"background_mode": "image", "background_image_path": "gone.png"}, f)
+        ui.load_switch_states()
+        self.assertEqual(settings.background_mode, "none")
+        self.assertFalse(settings.fp_ui["background"])
+
+
+class DownloadTest(unittest.TestCase):
+    def test_failed_download_is_not_retried_for_every_frame(self):
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.object(background, "MODELS_DIR", folder), \
+                patch.object(background, "_RETRY_AT", {}), \
+                patch.object(background, "update_status"), \
+                patch("modules.model_downloader._download", return_value=False) as download:
+            for _ in range(5):
+                self.assertIsNone(background._obtain_model(background.PRECISE_MODEL))
+            download.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()
