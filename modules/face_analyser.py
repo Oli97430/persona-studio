@@ -1,7 +1,9 @@
 import os
 import shutil
 from typing import Any
+import cv2
 import insightface
+import numpy as np
 import threading
 
 import modules.globals
@@ -182,6 +184,29 @@ def get_one_face(frame: Frame, faces: Any = None) -> Any:
         return min(faces, key=lambda x: x.bbox[0])
     except ValueError:
         return None
+
+
+def get_photo_face(photo: Frame) -> Any:
+    """``get_one_face`` for a photo chosen by the user, often a tight portrait.
+
+    The detector misses a face that fills the whole picture, so try again with
+    a margin around it. Coordinates are returned relative to ``photo``.
+    """
+    face = get_one_face(photo)
+    if face is not None:
+        return face
+    height, width = photo.shape[:2]
+    margin = max(height, width) // 4
+    face = get_one_face(cv2.copyMakeBorder(photo, margin, margin, margin, margin,
+                                           cv2.BORDER_CONSTANT, value=(0, 0, 0)))
+    if face is None:
+        return None
+    for name in ("kps", "landmark_2d_106"):
+        if face.get(name) is not None:
+            face[name] = face[name] - margin
+    # Callers crop the photo with this box.
+    face["bbox"] = np.clip(face["bbox"] - margin, 0, [width, height, width, height])
+    return face
 
 
 def get_many_faces(frame: Frame) -> Any:

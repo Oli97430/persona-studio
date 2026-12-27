@@ -23,6 +23,9 @@ source_path: str | None = None
 target_path: str | None = None
 output_path: str | None = None
 
+# Interface language chosen in the window (None: use --lang)
+ui_language: str | None = None
+
 # Processing Options
 frame_processors: List[str] = []
 keep_fps: bool = True
@@ -44,6 +47,7 @@ live_resizable: bool = True
 camera_input_combobox: Any | None = None # Placeholder for UI element if needed
 webcam_preview_running: bool = False
 show_fps: bool = False
+virtual_camera: bool = False      # Also send the live result to the OBS virtual camera
 live_async_swap: bool = False    # Run the swap model off the live loop (see AsyncLiveSwapper)
 
 # System Configuration

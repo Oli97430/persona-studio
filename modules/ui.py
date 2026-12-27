@@ -14,11 +14,13 @@ import os
 import platform
 import queue
 import re
+import shutil
 import sys
 import tempfile
 import threading
 import time
 import webbrowser
+from concurrent.futures import ThreadPoolExecutor
 from typing import Callable, List, Optional, Tuple
 
 import cv2
@@ -27,6 +29,7 @@ import requests
 from PIL import Image, ImageOps
 from PySide6.QtCore import (
     QObject,
+    QSize,
     QThread,
     QTimer,
     Qt,
@@ -45,6 +48,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QMainWindow,
+    QMessageBox,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -61,7 +65,7 @@ from modules.face_analyser import (
     detect_many_faces_fast,
     detect_one_face_fast,
     ensure_landmarks,
-    get_one_face,
+    get_photo_face,
     get_unique_faces_from_target_image,
     get_unique_faces_from_target_video,
     has_valid_map,
@@ -69,9 +73,10 @@ from modules.face_analyser import (
     reset_face_analyser,
     simplify_maps,
 )
+from modules import face_generator
 from modules.gettext import LanguageManager
 from modules.gpu_processing import gpu_cvt_color, gpu_flip, gpu_resize
-from modules.processors.frame.core import get_frame_processors_modules
+from modules.processors.frame.core import get_frame_processors_modules, needs_faces
 from modules.utilities import (
     has_image_extension,
     is_image,
@@ -79,6 +84,7 @@ from modules.utilities import (
 )
 from modules import imread_unicode
 from modules.video_capture import VideoCapturer
+from modules.virtual_camera import VirtualCamera
 
 if platform.system() == "Windows":
     from pygrabber.dshow_graph import FilterGraph
@@ -108,6 +114,12 @@ POPUP_LIVE_SCROLL_HEIGHT = 700
 
 MAPPER_PREVIEW_SIZE = 100
 THUMBNAIL_SIZE = (640, 640)
+
+LANGUAGE_NAMES = {
+    "en": "English", "de": "Deutsch", "es": "Español", "fi": "Suomi", "fr": "Français",
+    "id": "Bahasa Indonesia", "km": "ខ្មែរ", "ko": "한국어", "pt-br": "Português (Brasil)",
+    "ru": "Русский", "th": "ไทย", "tr": "Türkçe", "zh": "中文",
+}
 
 BACKGROUND_MODES = {"None": "none", "Blur": "blur", "Solid color": "color", "Image": "image", "Video": "video"}
 
@@ -155,6 +167,7 @@ QPushButton#primary:pressed { background-color: #409a44; }
 QPushButton#exit { background: transparent; border: none; color: #b7bdd6; padding: 0 6px; }
 QPushButton#exit:hover { color: #ffaaa5; background: #392735; }
 QPushButton#icon { font-size: 17px; padding: 0; }
+QPushButton#picture { min-width: 194px; min-height: 194px; padding: 0; }
 QPushButton:disabled, QPushButton#primary:disabled, QComboBox:disabled {
     color: #a5aac0;
     background: #2e2e42;
@@ -207,8 +220,10 @@ WORKER_SHUTDOWN_GRACE_MS = 30000
 # async swap result. A short detector miss keeps it, so the swap resumes at
 # once instead of showing the real face for a whole inference.
 ASYNC_SWAP_FACE_LOSS_GRACE_S = 0.5
+FPS_UPDATE_INTERVAL_S = 0.5
 _MAPPER: Optional["MapperDialog"] = None
 _LIVE_MAPPER: Optional["LiveMapperDialog"] = None
+_FACE_CREATOR: Optional["FaceCreatorDialog"] = None
 _LANG: Optional[LanguageManager] = None
 _BRIDGE: Optional["_UIBridge"] = None
 
@@ -297,6 +312,13 @@ def render_video_preview(
 # ─── persistence ─────────────────────────────────────────────────────────
 
 
+def available_languages() -> dict:
+    """Language code -> name, for English and every file in locales/."""
+    folder = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "locales")
+    codes = sorted(name[:-5] for name in os.listdir(folder) if name.endswith(".json"))
+    return {code: LANGUAGE_NAMES.get(code, code) for code in ["en", *codes]}
+
+
 def save_switch_states():
     state = {
         "keep_fps": modules.globals.keep_fps,
@@ -311,6 +333,7 @@ def save_switch_states():
         "live_resizable": modules.globals.live_resizable,
         "fp_ui": modules.globals.fp_ui,
         "show_fps": modules.globals.show_fps,
+        "virtual_camera": modules.globals.virtual_camera,
         "live_async_swap": modules.globals.live_async_swap,
         "mouth_mask": modules.globals.mouth_mask,
         "show_mouth_mask_box": modules.globals.show_mouth_mask_box,
@@ -318,6 +341,7 @@ def save_switch_states():
         "forehead_height": modules.globals.forehead_height,
         "capture_resolution": list(modules.globals.capture_resolution),
         "det_size": modules.globals.det_size,
+        "language": modules.globals.ui_language,
         "background_mode": modules.globals.background_mode,
         "background_image_path": modules.globals.background_image_path,
         "background_video_path": modules.globals.background_video_path,
@@ -348,6 +372,7 @@ def load_switch_states():
         modules.globals.live_resizable = state.get("live_resizable", False)
         modules.globals.fp_ui = state.get("fp_ui", {"face_enhancer": False})
         modules.globals.show_fps = state.get("show_fps", False)
+        modules.globals.virtual_camera = state.get("virtual_camera") is True
         modules.globals.live_async_swap = state.get("live_async_swap", False)
         # Mouth mask always starts disabled (slider at 0) on launch,
         # regardless of the persisted value — enable it explicitly each session.
@@ -370,11 +395,13 @@ def load_switch_states():
                 pass
         if state.get("det_size") in (160, 320, 640):
             modules.globals.det_size = int(state["det_size"])
+        language = state.get("language")
+        modules.globals.ui_language = language if language in available_languages() else None
         image = state.get("background_image_path")
-        if isinstance(image, str) and os.path.isfile(image):
+        if isinstance(image, str):
             modules.globals.background_image_path = image
         video = state.get("background_video_path")
-        if isinstance(video, str) and os.path.isfile(video):
+        if isinstance(video, str):
             modules.globals.background_video_path = video
         modules.globals.background_precise = state.get("background_precise") is True
         blur = state.get("background_blur")
@@ -386,12 +413,12 @@ def load_switch_states():
         mode = state.get("background_mode")
         if mode == "green":  # Name used before the colour became selectable
             mode = "color"
-        if mode not in BACKGROUND_MODES.values() or (
-            mode == "image" and not modules.globals.background_image_path
-        ) or (
-            mode == "video" and not modules.globals.background_video_path
-        ):
+        if mode is None:
             mode = "none"
+        elif mode not in BACKGROUND_MODES.values():
+            mode = "blur"
+        # Keep "image" and "video" even if the file is gone: the processor then
+        # blurs. Switching the mode off here would expose the real background.
         modules.globals.background_mode = mode
         modules.globals.fp_ui["background"] = mode != "none"
     except FileNotFoundError:
@@ -570,8 +597,11 @@ class _Switch(QCheckBox):
 
 
 class MainWindow(QMainWindow):
+    sourceFaceMissing = Signal(str)
+
     def __init__(self, start_cb: Callable, destroy_cb: Callable):
         super().__init__()
+        self.sourceFaceMissing.connect(self._on_source_face_missing)
         load_switch_states()
         self._start_cb = start_cb
         self._destroy_cb = destroy_cb
@@ -598,6 +628,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(self._build_background_card())
         layout.addWidget(self._build_action_card())
         layout.addWidget(self._build_camera_card())
+        layout.addLayout(self._build_language_row())
 
         self.statusBar().showMessage(_("Ready"))
         footer = QLabel("deeplivecam.net")
@@ -610,6 +641,28 @@ class MainWindow(QMainWindow):
         self.btn_destroy.setToolTip(_("Stop processing and close the application"))
         self.btn_destroy.clicked.connect(self.close)
         self.statusBar().addPermanentWidget(self.btn_destroy)
+
+    def _build_language_row(self) -> QHBoxLayout:
+        row = QHBoxLayout()
+        label = QLabel(_("Language"))
+        label.setMinimumWidth(85)
+        row.addWidget(label)
+        self.cb_language = _ComboBox()
+        label.setBuddy(self.cb_language)
+        for code, name in available_languages().items():
+            self.cb_language.addItem(name, code)
+        current = _LANG.current_language if _LANG is not None else "en"
+        self.cb_language.setCurrentIndex(max(0, self.cb_language.findData(current)))
+        self.cb_language.currentIndexChanged.connect(self._on_language_change)
+        row.addWidget(self.cb_language, 1)
+        return row
+
+    def _on_language_change(self, _index: int) -> None:
+        code = self.cb_language.currentData()
+        modules.globals.ui_language = code
+        save_switch_states()
+        # Say it in the language that was just picked.
+        self.set_status(LanguageManager(code)._("Restart the application to change the language"))
 
     def _build_image_row(self) -> QHBoxLayout:
         row = QHBoxLayout()
@@ -639,6 +692,13 @@ class MainWindow(QMainWindow):
         self.btn_random_face.setToolTip(_("Get a random face from thispersondoesnotexist.com"))
         self.btn_random_face.clicked.connect(self._on_random_face)
         buttons.addWidget(self.btn_random_face)
+        self.btn_create_face = QPushButton("☺")
+        self.btn_create_face.setObjectName("icon")
+        self.btn_create_face.setFixedSize(40, 30)
+        self.btn_create_face.setToolTip(
+            _("Create a fictional face: sex, age, skin, hair, eyes..."))
+        self.btn_create_face.clicked.connect(self._on_create_face)
+        buttons.addWidget(self.btn_create_face)
 
         self.btn_swap = QPushButton("↔")
         self.btn_swap.setObjectName("icon")
@@ -687,7 +747,12 @@ class MainWindow(QMainWindow):
         self.sw_color_fix = self._switch(
             "color_correction", "Fix Blueish Cam", "Fix blue/green color cast from some webcams"
         )
-        items = [self.sw_map_faces, self.sw_many_faces, self.sw_poisson, self.sw_color_fix]
+        self.sw_swap_faces = _Switch(
+            _("Swap faces"), _swap_enabled(),
+            _("Turn off to keep the real face, for example to change only the background"),
+        )
+        self.sw_swap_faces.toggled.connect(self._on_swap_faces_toggled)
+        items = [self.sw_swap_faces, self.sw_map_faces, self.sw_many_faces, self.sw_poisson, self.sw_color_fix]
         for i, widget in enumerate(items):
             grid.addWidget(widget, i // 2, i % 2)
         grid.setColumnStretch(0, 1)
@@ -730,6 +795,8 @@ class MainWindow(QMainWindow):
         elif modules.globals.fp_ui.get("face_enhancer_gpen256", False):
             initial = "GPEN-256"
         self.cb_enhancer.setCurrentText(initial)
+        # Any text missing from key_map means no enhancement.
+        self.cb_enhancer.setItemText(0, _("None"))
         self.cb_enhancer.currentTextChanged.connect(self._on_enhancer_change)
         self.cb_enhancer.setToolTip(_("Select a face enhancement model (None = no enhancement)"))
         layout.addWidget(self.cb_enhancer, 1)
@@ -949,7 +1016,14 @@ class MainWindow(QMainWindow):
         toggles.addWidget(self.sw_show_fps, 1)
         toggles.addWidget(self.sw_async_swap, 1)
         grid.addLayout(toggles, 2, 0, 1, 5)
-        grid.addWidget(self.btn_live, 3, 0, 1, 5)
+        self.sw_virtual_camera = self._switch(
+            "virtual_camera", "Virtual camera",
+            "Send the Live result to Discord, Zoom, Teams or WhatsApp: choose "
+            "OBS Virtual Camera as the camera there. OBS must be installed, "
+            "but does not need to be open.",
+        )
+        grid.addWidget(self.sw_virtual_camera, 3, 0, 1, 5)
+        grid.addWidget(self.btn_live, 4, 0, 1, 5)
         grid.setColumnStretch(1, 2)
         grid.setColumnStretch(3, 1)
         return card
@@ -990,6 +1064,7 @@ class MainWindow(QMainWindow):
     # ── slot handlers ────────────────────────────────────────────────────
 
     def set_status(self, text: str) -> None:
+        text = _(text)
         self.statusBar().showMessage(text)
         self.statusBar().setToolTip(text)
 
@@ -1012,6 +1087,38 @@ class MainWindow(QMainWindow):
         modules.globals.source_path = path
         _RECENT_SOURCE_DIR = os.path.dirname(path)
         self.source_label.setPixmap(pixmap)
+        self._check_source_face()
+
+    def _check_source_face(self) -> None:
+        """Warn, without blocking the window, when the source photo has no face."""
+        path = modules.globals.source_path
+        if not path or not modules.globals.fp_ui.get("face_swapper", True):
+            return
+
+        def check() -> None:
+            try:
+                frame = imread_unicode(path)
+                missing = frame is not None and get_photo_face(frame) is None
+            except Exception as error:
+                print(f"Could not check the source photo: {error}")
+                return
+            if missing:
+                self.sourceFaceMissing.emit(path)
+
+        threading.Thread(target=check, daemon=True).start()
+
+    def _on_source_face_missing(self, path: str) -> None:
+        if path != modules.globals.source_path:
+            return    # Another photo was chosen meanwhile
+        self.set_status(_("No face detected in the source photo"))
+        box = QMessageBox(
+            QMessageBox.Icon.Warning, _("No face detected in the source photo"),
+            _("The face swap will do nothing with this photo. Choose one where the whole "
+              "face is visible, with some space around it."),
+            QMessageBox.StandardButton.Ok, self,
+        )
+        box.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        box.open()
 
     def _on_select_target(self) -> None:
         path, _filter = QFileDialog.getOpenFileName(
@@ -1035,6 +1142,13 @@ class MainWindow(QMainWindow):
         modules.globals.target_path = path
         _RECENT_TARGET_DIR = os.path.dirname(path)
         self.target_label.setPixmap(pixmap)
+
+    def _on_create_face(self) -> None:
+        global _FACE_CREATOR
+        if _FACE_CREATOR is None:
+            _FACE_CREATOR = FaceCreatorDialog(self)
+        _FACE_CREATOR.show()
+        _FACE_CREATOR.raise_()
 
     def _on_random_face(self) -> None:
         if _PREVIEW is not None:
@@ -1070,6 +1184,7 @@ class MainWindow(QMainWindow):
                 raise
             modules.globals.source_path = temp_path
             self.source_label.setPixmap(pixmap)
+            self._check_source_face()
         except Exception as exc:
             print(f"Failed to fetch random face: {exc}")
 
@@ -1086,6 +1201,13 @@ class MainWindow(QMainWindow):
             _PREVIEW.hide()
         self.source_label.setPixmap(render_image_preview(tp, THUMBNAIL_SIZE))
         self.target_label.setPixmap(render_image_preview(sp, THUMBNAIL_SIZE))
+        self._check_source_face()
+
+    def _on_swap_faces_toggled(self, value: bool) -> None:
+        _update_tumbler("face_swapper", value)
+        if value:
+            self._check_source_face()
+        self._schedule_preview()
 
     def _on_map_faces_toggled(self, value: bool) -> None:
         modules.globals.map_faces = value
@@ -1149,6 +1271,8 @@ class MainWindow(QMainWindow):
             self.set_status(_("Could not read background video"))
             return False
         modules.globals.background_video_path = path
+        from modules.processors.frame.background import live_video_path
+        live_video_path()  # Start converting a large video before it is needed
         self.btn_background_video.setToolTip(path)
         self._set_background_mode("video")
         return True
@@ -1218,7 +1342,7 @@ class MainWindow(QMainWindow):
         if _MAPPER is not None and _MAPPER.isVisible():
             update_status("Please complete pop-up or close it.")
             return
-        if modules.globals.map_faces:
+        if modules.globals.map_faces and _swap_enabled():
             modules.globals.source_target_map = []
             if is_image(modules.globals.target_path):
                 update_status("Getting unique faces")
@@ -1259,7 +1383,7 @@ class MainWindow(QMainWindow):
             return
         if _PREVIEW.isVisible():
             _PREVIEW.hide()
-        elif modules.globals.source_path and modules.globals.target_path:
+        elif modules.globals.target_path and (modules.globals.source_path or not _swap_enabled()):
             _PREVIEW.init_for_target()
             _PREVIEW.refresh_frame(0)
             _PREVIEW.show()
@@ -1274,9 +1398,11 @@ class MainWindow(QMainWindow):
             update_status("Source x Target Mapper is already open.")
             _LIVE_MAPPER.raise_()
             return
-        if not modules.globals.map_faces:
+        if not _swap_enabled():
+            _open_webcam_preview(camera_index)
+        elif not modules.globals.map_faces:
             if modules.globals.source_path is None:
-                update_status("Please select a source image first")
+                update_status("Select a source image, or turn off Swap faces")
                 return
             from modules.face_analyser import get_face_analyser
             from modules.processors.frame.face_swapper import get_face_swapper
@@ -1291,6 +1417,10 @@ class MainWindow(QMainWindow):
         # Treat OS-level close as Destroy click
         self._destroy_cb()
         event.accept()
+
+
+def _swap_enabled() -> bool:
+    return modules.globals.fp_ui.get("face_swapper", True)
 
 
 def _update_tumbler(var: str, value: bool) -> None:
@@ -1342,7 +1472,8 @@ class PreviewWindow(QWidget):
 
     def refresh_frame(self, frame_number: int = 0) -> None:
         self.refresh_timer.stop()
-        if not (modules.globals.source_path and modules.globals.target_path):
+        swap = _swap_enabled()
+        if not modules.globals.target_path or (swap and not modules.globals.source_path):
             return
         update_status("Processing...")
         if is_image(modules.globals.target_path):
@@ -1355,15 +1486,18 @@ class PreviewWindow(QWidget):
             return
         if modules.globals.nsfw_filter and check_and_ignore_nsfw(temp_frame):
             return
-        source_frame = imread_unicode(modules.globals.source_path)
-        if source_frame is None:
-            update_status(
-                f"Could not read source image: {modules.globals.source_path}"
-            )
-            return
+        source_face = None
+        if swap:
+            source_frame = imread_unicode(modules.globals.source_path)
+            if source_frame is None:
+                update_status(
+                    f"Could not read source image: {modules.globals.source_path}"
+                )
+                return
+            source_face = get_photo_face(source_frame)
         from modules.processors.frame.core import get_frame_processors_modules as _gfpm
         for fp in _gfpm(modules.globals.frame_processors):
-            temp_frame = fp.process_frame(get_one_face(source_frame), temp_frame)
+            temp_frame = fp.process_frame(source_face, temp_frame)
         # Fit to current widget size while preserving aspect ratio.
         h, w = temp_frame.shape[:2]
         bound_w = min(PREVIEW_MAX_WIDTH, max(self.width(), PREVIEW_DEFAULT_WIDTH))
@@ -1406,15 +1540,90 @@ class _CaptureWorker(QThread):
                     pass
 
 
+def _can_overlap_stages(active) -> bool:
+    """Whether the swap may start on a frame while the previous one is finished.
+
+    Only on CUDA, and only once the swap model has loaded: see
+    ``can_overlap_other_models`` in face_swapper.
+    """
+    return any("CUDAExecutionProvider" in p for p in modules.globals.execution_providers) and all(
+        fp.can_overlap_other_models() for fp in active if fp.NAME == "DLC.FACE-SWAPPER"
+    )
+
+
 class _ProcessingWorker(QThread):
     """Pulls raw frames, runs detect/swap/enhance, pushes processed frames."""
 
-    def __init__(self, capture_queue, processed_queue, stop_event, camera_fps: float):
+    def __init__(self, capture_queue, processed_queue, stop_event, camera_fps: float,
+                 camera_name: str = ""):
         super().__init__()
         self._cq = capture_queue
         self._pq = processed_queue
         self._stop = stop_event
         self._fps = camera_fps
+        self._prev_time = time.time()
+        self._frame_count = 0
+        self._shown_fps = 0.0
+        self._virtual_camera = VirtualCamera(camera_fps, camera_name, update_status)
+
+    def _finish(self, temp_frame, processors, active, faces, source_image) -> None:
+        """Run the processors that follow the swap, then output the frame."""
+        for fp in processors:
+            if fp.NAME == "DLC.FACE-ENHANCER":
+                if modules.globals.fp_ui["face_enhancer"]:
+                    temp_frame = fp.process_frame(
+                        None, temp_frame, detected_faces=faces
+                    )
+            elif fp.NAME == "DLC.FACE-ENHANCER-GPEN256":
+                if modules.globals.fp_ui.get("face_enhancer_gpen256", False):
+                    temp_frame = fp.process_frame(
+                        None, temp_frame, detected_faces=faces
+                    )
+            elif fp.NAME == "DLC.FACE-ENHANCER-GPEN512":
+                if modules.globals.fp_ui.get("face_enhancer_gpen512", False):
+                    temp_frame = fp.process_frame(
+                        None, temp_frame, detected_faces=faces
+                    )
+            else:
+                temp_frame = fp.process_frame(source_image, temp_frame)
+
+        if modules.globals.background_mode != "none" and not any(
+            fp.NAME == "DLC.BACKGROUND" for fp in active
+        ):
+            # Just switched on, or failed to load: drop the frame rather
+            # than show the real background.
+            return
+
+        # Before the frame rate is drawn: it is only for the preview.
+        if modules.globals.virtual_camera:
+            self._virtual_camera.send(temp_frame)
+        else:
+            self._virtual_camera.close()
+
+        current_time = time.time()
+        self._frame_count += 1
+        if current_time - self._prev_time >= FPS_UPDATE_INTERVAL_S:
+            self._shown_fps = self._frame_count / (current_time - self._prev_time)
+            self._frame_count = 0
+            self._prev_time = current_time
+
+        if modules.globals.show_fps:
+            cv2.putText(
+                temp_frame, f"FPS: {self._shown_fps:.1f}", (10, 30),
+                cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 2,
+            )
+
+        try:
+            self._pq.put_nowait(temp_frame)
+        except queue.Full:
+            try:
+                self._pq.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                self._pq.put_nowait(temp_frame)
+            except queue.Full:
+                pass
 
     def run(self) -> None:
         frame_processors = get_frame_processors_modules(modules.globals.frame_processors)
@@ -1423,10 +1632,8 @@ class _ProcessingWorker(QThread):
         source_image = None
         last_source_path = None
         reported_source_error = None
-        prev_time = time.time()
-        fps_update_interval = 0.5
-        frame_count = 0
-        fps = 0.0
+        finisher = ThreadPoolExecutor(max_workers=1, thread_name_prefix="live-finish")
+        finishing = None
         det_count = 0
         cached_target_face = None
         cached_many_faces = None
@@ -1441,6 +1648,12 @@ class _ProcessingWorker(QThread):
             temp_frame = frame
             if modules.globals.live_mirror:
                 temp_frame = gpu_flip(temp_frame, 1)
+            # A copy: switching a processor off mid-frame must not make the
+            # loops below skip the next one (which may hide the background).
+            active = list(frame_processors)
+            if finishing is not None and not _can_overlap_stages(active):
+                finishing.result()
+                finishing = None
 
             if not modules.globals.map_faces:
                 source_path = modules.globals.source_path
@@ -1473,10 +1686,13 @@ class _ProcessingWorker(QThread):
                     else:
                         last_source_path = source_path
                         reported_source_error = None
-                        source_image = get_one_face(source_frame)
+                        source_image = get_photo_face(source_frame)
 
                 det_count += 1
-                if det_count % det_interval == 0:
+                if not needs_faces(active):
+                    cached_target_face = None
+                    cached_many_faces = None
+                elif det_count % det_interval == 0:
                     if modules.globals.many_faces:
                         cached_target_face = None
                         cached_many_faces = detect_many_faces_fast(temp_frame)
@@ -1495,23 +1711,9 @@ class _ProcessingWorker(QThread):
                 if cached_faces and masking_needs_landmarks():
                     ensure_landmarks(temp_frame, cached_faces)
 
-                for fp in frame_processors:
-                    if fp.NAME == "DLC.FACE-ENHANCER":
-                        if modules.globals.fp_ui["face_enhancer"]:
-                            temp_frame = fp.process_frame(
-                                None, temp_frame, detected_faces=cached_faces
-                            )
-                    elif fp.NAME == "DLC.FACE-ENHANCER-GPEN256":
-                        if modules.globals.fp_ui.get("face_enhancer_gpen256", False):
-                            temp_frame = fp.process_frame(
-                                None, temp_frame, detected_faces=cached_faces
-                            )
-                    elif fp.NAME == "DLC.FACE-ENHANCER-GPEN512":
-                        if modules.globals.fp_ui.get("face_enhancer_gpen512", False):
-                            temp_frame = fp.process_frame(
-                                None, temp_frame, detected_faces=cached_faces
-                            )
-                    elif fp.NAME == "DLC.FACE-SWAPPER":
+                remaining = []
+                for fp in active:
+                    if fp.NAME == "DLC.FACE-SWAPPER":
                         swapped_bboxes = []
                         if modules.globals.many_faces and cached_many_faces:
                             result = temp_frame.copy()
@@ -1538,7 +1740,7 @@ class _ProcessingWorker(QThread):
                                 swapped_bboxes.append(cached_target_face.bbox.astype(int))
                         temp_frame = fp.apply_post_processing(temp_frame, swapped_bboxes)
                     else:
-                        temp_frame = fp.process_frame(source_image, temp_frame)
+                        remaining.append(fp)
 
                 # Once the face has been gone for a while, or async swap is
                 # switched off, the last async result is stale.
@@ -1560,9 +1762,11 @@ class _ProcessingWorker(QThread):
                 # from a fresh detection and a fresh async result.
                 cached_target_face = None
                 cached_many_faces = None
+                cached_faces = None
+                remaining = []
                 if async_swapper is not None:
                     async_swapper.clear()
-                for fp in frame_processors:
+                for fp in active:
                     if fp.NAME == "DLC.FACE-ENHANCER":
                         if modules.globals.fp_ui["face_enhancer"]:
                             temp_frame = fp.process_frame_v2(temp_frame)
@@ -1573,31 +1777,19 @@ class _ProcessingWorker(QThread):
                     else:
                         temp_frame = fp.process_frame_v2(temp_frame)
 
-            current_time = time.time()
-            frame_count += 1
-            if current_time - prev_time >= fps_update_interval:
-                fps = frame_count / (current_time - prev_time)
-                frame_count = 0
-                prev_time = current_time
+            # One frame at a time in the second stage: order is kept, and the
+            # preview is never more than one frame behind.
+            if finishing is not None:
+                finishing.result()
+                finishing = None
+            stage = (temp_frame, remaining, active, cached_faces, source_image)
+            if remaining and _can_overlap_stages(active):
+                finishing = finisher.submit(self._finish, *stage)
+            else:
+                self._finish(*stage)
 
-            if modules.globals.show_fps:
-                cv2.putText(
-                    temp_frame, f"FPS: {fps:.1f}", (10, 30),
-                    cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 2,
-                )
-
-            try:
-                self._pq.put_nowait(temp_frame)
-            except queue.Full:
-                try:
-                    self._pq.get_nowait()
-                except queue.Empty:
-                    pass
-                try:
-                    self._pq.put_nowait(temp_frame)
-                except queue.Full:
-                    pass
-
+        finisher.shutdown(wait=True)
+        self._virtual_camera.close()
         if async_swapper is not None:
             async_swapper.close()
 
@@ -1606,7 +1798,7 @@ class WebcamPreviewWindow(QWidget):
     def __init__(self, camera_index: int):
         super().__init__()
         self.setObjectName("preview")
-        self.setWindowTitle("Live Preview")
+        self.setWindowTitle(_("Live Preview"))
         self.resize(PREVIEW_DEFAULT_WIDTH, PREVIEW_DEFAULT_HEIGHT)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -1636,7 +1828,8 @@ class WebcamPreviewWindow(QWidget):
             self._cap, self._capture_queue, self._stop_event
         )
         self._processing_worker = _ProcessingWorker(
-            self._capture_queue, self._processed_queue, self._stop_event, camera_fps
+            self._capture_queue, self._processed_queue, self._stop_event, camera_fps,
+            getattr(self._cap, "device_name", ""),
         )
         self._capture_worker.start()
         self._processing_worker.start()
@@ -1728,6 +1921,148 @@ def _mapped_face(item: dict, kind: str, row: int) -> QLabel:
     return label
 
 
+class FaceCreatorDialog(QDialog):
+    """Fictional source faces drawn to order. The choices stay until the app quits;
+    the drawing process only lives while the window is open."""
+
+    answered = Signal(object)
+
+    def __init__(self, main: "MainWindow"):
+        super().__init__(main)
+        self._main = main
+        self._generator = None
+        self._folder = None
+        self._request = 0
+        self._ready = False
+        self._paths: List[str] = []
+        self.answered.connect(self._on_answer)
+        self.setWindowTitle(_("Create a face"))
+        layout = QVBoxLayout(self)
+
+        form = QGridLayout()
+        self._choices = {}
+        for index, (name, options) in enumerate(face_generator.CRITERIA.items()):
+            combo = _ComboBox()
+            combo.addItem(_(face_generator.ANY), None)
+            for option in options:
+                combo.addItem(_(option), option)
+            label = QLabel(_(name))
+            label.setBuddy(combo)
+            row, column = divmod(index, 2)
+            form.addWidget(label, row, column * 2)
+            form.addWidget(combo, row, column * 2 + 1)
+            self._choices[name] = combo
+        form.setColumnStretch(1, 1)
+        form.setColumnStretch(3, 1)
+        layout.addLayout(form)
+
+        self._age = _Slider(Qt.Orientation.Horizontal)
+        self._age.setRange(face_generator.MIN_AGE, face_generator.MAX_AGE)
+        self._age.setValue(30)
+        age_value = QLabel("30")
+        age_value.setObjectName("value")
+        self._age.valueChanged.connect(lambda age: age_value.setText(str(age)))
+        age_row = QHBoxLayout()
+        age_row.addWidget(QLabel(_("Age")))
+        age_row.addWidget(self._age, 1)
+        age_row.addWidget(age_value)
+        layout.addLayout(age_row)
+
+        self._btn_draw = QPushButton(_("Create 4 faces"))
+        self._btn_draw.setObjectName("primary")
+        self._btn_draw.clicked.connect(self._draw)
+        layout.addWidget(self._btn_draw)
+
+        pictures = QHBoxLayout()
+        self._pictures = []
+        for index in range(face_generator.PICTURES_PER_BATCH):
+            button = QPushButton()
+            button.setObjectName("picture")
+            button.setIconSize(QSize(190, 190))
+            button.setEnabled(False)
+            button.setToolTip(_("Use this face"))
+            button.clicked.connect(lambda _checked, n=index: self._use(n))
+            pictures.addWidget(button)
+            self._pictures.append(button)
+        layout.addLayout(pictures)
+
+        self._status = QLabel("")
+        self._status.setWordWrap(True)
+        layout.addWidget(self._status)
+        note = QLabel(_("Only the features go onto the video: your own hair and most of your skin tone stay."))
+        note.setWordWrap(True)
+        layout.addWidget(note)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if self._generator is None:
+            self._ready = False
+            self._folder = tempfile.mkdtemp(prefix="deep_live_cam_faces_")
+            self._btn_draw.setEnabled(False)
+            self._status.setText(_("Loading the generator, 20 to 60 seconds..."))
+            self._generator = face_generator.FaceGenerator(self.answered.emit)
+
+    def _draw(self) -> None:
+        self._request += 1
+        self._paths = []
+        for button in self._pictures:
+            button.setIcon(QIcon())
+            button.setEnabled(False)
+        self._btn_draw.setEnabled(False)
+        self._status.setText(_("Creating the faces, 10 to 25 seconds..."))
+        self._generator.draw(
+            self._request,
+            {name: combo.currentData() for name, combo in self._choices.items()},
+            self._age.value(), self._folder)
+
+    def _on_answer(self, answer: dict) -> None:
+        if self._generator is None:
+            return    # Sent just before the window was closed
+        event = answer["event"]
+        if event == "image" and len(self._paths) < len(self._pictures):
+            button = self._pictures[len(self._paths)]
+            self._paths.append(answer["path"])
+            button.setIcon(QIcon(QPixmap(answer["path"])))
+            button.setEnabled(True)
+        elif event == "ready":
+            self._ready = True
+            self._btn_draw.setEnabled(True)
+            self._status.setText(_("Choose the criteria, then create the faces."))
+        elif event == "done":
+            self._btn_draw.setEnabled(True)
+            self._status.setText(_("Click the face to use."))
+        elif event == "missing":
+            self._status.setText(_("The generator needs a Python with diffusers, transformers "
+                                   "and accelerate."))
+        elif event == "error":
+            print(f"Face generator: {answer['message']}")
+            # One failed drawing can be tried again; a process that never loaded cannot.
+            self._btn_draw.setEnabled(self._ready and "id" in answer)
+            self._status.setText(_("The generator failed. Close and reopen this window. Details: ")
+                                 + answer["message"][:200])
+
+    def _use(self, index: int) -> None:
+        os.makedirs(face_generator.OUTPUT_DIR, exist_ok=True)
+        path = shutil.copy(self._paths[index], face_generator.OUTPUT_DIR)
+        self._main._load_source(path)
+        self._status.setText(_("Face in use, saved in the generated_faces folder."))
+
+    def _stop(self) -> None:
+        generator, self._generator = self._generator, None
+        if generator is not None:
+            generator.close()
+            shutil.rmtree(self._folder, ignore_errors=True)
+            self._paths = []
+            for button in self._pictures:
+                button.setIcon(QIcon())
+                button.setEnabled(False)
+
+    def done(self, result: int) -> None:
+        # Escape, the close button and close() all end here.
+        self._stop()
+        super().done(result)
+
+
 class MapperDialog(QDialog):
     """Source × Target mapper for image / video processing."""
 
@@ -1790,7 +2125,7 @@ class MapperDialog(QDialog):
         if not path:
             return
         cv2_img = imread_unicode(path)
-        face = get_one_face(cv2_img)
+        face = get_photo_face(cv2_img)
         if face is None:
             self.set_status("Face could not be detected in last upload!")
             return
@@ -1884,7 +2219,7 @@ class LiveMapperDialog(QDialog):
         if not path:
             return
         cv2_img = imread_unicode(path)
-        face = get_one_face(cv2_img)
+        face = get_photo_face(cv2_img)
         if face is None:
             self.set_status("Face could not be detected in last upload!")
             return
@@ -1946,7 +2281,7 @@ def close_mapper_window() -> None:
 
 def _close_live_windows() -> None:
     """Close every window that owns worker threads, so the threads stop."""
-    for win in (_WEBCAM_PREVIEW, _LIVE_MAPPER):
+    for win in (_WEBCAM_PREVIEW, _LIVE_MAPPER, _FACE_CREATOR):
         if win is None:
             continue
         try:
@@ -1972,7 +2307,9 @@ def init(
 ) -> _Window:
     global _APP, _MAIN, _PREVIEW, _LANG, _BRIDGE
 
-    _LANG = LanguageManager(lang)
+    load_switch_states()
+    # An explicit --lang wins over the language saved from the window.
+    _LANG = LanguageManager(lang if lang != "en" else modules.globals.ui_language or "en")
     if QApplication.instance() is None:
         _APP = QApplication(sys.argv)
     else:

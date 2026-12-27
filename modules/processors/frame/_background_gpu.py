@@ -21,6 +21,10 @@ def is_supported(session: Any) -> bool:
             and "CUDAExecutionProvider" in session.get_providers())
 
 
+def blank(shape: tuple) -> "torch.Tensor":
+    return torch.zeros(shape, device="cuda")
+
+
 def _resize(image: "torch.Tensor", height: int, width: int) -> "torch.Tensor":
     if image.shape[2:] == (height, width):
         return image

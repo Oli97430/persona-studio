@@ -4,6 +4,7 @@ Provides session creation, pre/post processing, and the core
 enhance-face-via-ONNX pipeline.
 """
 
+from functools import lru_cache
 import os
 import platform
 import threading
@@ -147,19 +148,15 @@ def preprocess_face(face_img: np.ndarray, input_size: int) -> np.ndarray:
     GPEN-BFR expects [1, 3, H, W] float32 in RGB, normalized to [-1, 1].
     """
     resized = cv2.resize(face_img, (input_size, input_size), interpolation=cv2.INTER_LINEAR)
-    rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
-    blob = rgb.astype(np.float32) / 255.0 * 2.0 - 1.0
-    blob = np.transpose(blob, (2, 0, 1))[np.newaxis, ...]
-    return blob
+    return cv2.dnn.blobFromImage(resized, 1 / 127.5, mean=(127.5,) * 3, swapRB=True)
 
 
 def postprocess_face(output: np.ndarray) -> np.ndarray:
     """Convert ONNX output [1, 3, H, W] float32 back to BGR uint8 image."""
-    img = output[0].transpose(1, 2, 0)
-    img = ((img + 1.0) / 2.0 * 255.0)
-    img = np.clip(img, 0, 255).astype(np.uint8)
-    img = cv2.cvtColor(img, cv2.COLOR_RGB2BGR)
-    return img
+    red, green, blue = output[0]
+    img = cv2.merge((blue, green, red))
+    # Saturates below 0 and above 255.
+    return cv2.add(cv2.multiply(img, (127.5,) * 4), (127.5,) * 4, dtype=cv2.CV_8U)
 
 
 def _get_face_affine(face: Any, input_size: int):
@@ -220,25 +217,34 @@ def enhance_face_onnx(
         output = run_inference(session, input_name, blob)
     enhanced = postprocess_face(output)
 
-    # Create mask for blending (feathered edges)
-    mask = np.ones((input_size, input_size), dtype=np.float32)
-    border = max(1, input_size // 16)
-    mask[:border, :] = np.linspace(0, 1, border)[:, np.newaxis]
-    mask[-border:, :] = np.linspace(1, 0, border)[:, np.newaxis]
-    mask[:, :border] = np.minimum(mask[:, :border], np.linspace(0, 1, border)[np.newaxis, :])
-    mask[:, -border:] = np.minimum(mask[:, -border:], np.linspace(1, 0, border)[np.newaxis, :])
+    return _paste_face(frame, enhanced, inv_M)
 
-    h, w = frame.shape[:2]
-    warped_enhanced = cv2.warpAffine(
-        enhanced, inv_M, (w, h),
-        flags=cv2.INTER_LINEAR, borderValue=(0, 0, 0),
-    )
-    warped_mask = cv2.warpAffine(
-        mask, inv_M, (w, h),
-        flags=cv2.INTER_LINEAR, borderValue=0,
-    )
 
-    mask_3ch = warped_mask[:, :, np.newaxis]
-    result = (warped_enhanced.astype(np.float32) * mask_3ch +
-              frame.astype(np.float32) * (1.0 - mask_3ch))
-    return np.clip(result, 0, 255).astype(np.uint8)
+@lru_cache(maxsize=4)
+def _feathered_mask(size: int) -> np.ndarray:
+    """1 inside, fading to 0 on the edges."""
+    ramp = np.ones(size, dtype=np.float32)
+    border = max(1, size // 16)
+    ramp[:border] = np.linspace(0, 1, border)
+    ramp[-border:] = np.linspace(1, 0, border)
+    return np.minimum(ramp[:, None], ramp[None, :])
+
+
+def _paste_face(frame: np.ndarray, enhanced: np.ndarray, inv_M: np.ndarray) -> np.ndarray:
+    """Blend the face back, touching only the part of the frame it covers."""
+    size = enhanced.shape[0]
+    corners = np.array([[0, 0, 1], [size, 0, 1], [size, size, 1], [0, size, 1]]) @ inv_M.T
+    height, width = frame.shape[:2]
+    x1, y1 = np.maximum(np.floor(corners.min(0)).astype(int) - 1, 0)
+    x2, y2 = np.minimum(np.ceil(corners.max(0)).astype(int) + 2, (width, height))
+    if x2 <= x1 or y2 <= y1:
+        return frame
+    to_region = inv_M.copy()
+    to_region[:, 2] -= (x1, y1)
+    region = (int(x2 - x1), int(y2 - y1))
+    face = cv2.warpAffine(enhanced, to_region, region, flags=cv2.INTER_LINEAR)
+    mask = cv2.warpAffine(_feathered_mask(size), to_region, region, flags=cv2.INTER_LINEAR)
+    result = frame.copy()
+    below = np.ascontiguousarray(result[y1:y2, x1:x2])
+    result[y1:y2, x1:x2] = cv2.blendLinear(face, below, mask, 1.0 - mask)
+    return result

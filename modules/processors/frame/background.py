@@ -6,7 +6,10 @@ edges stay stable in live and video modes.
 """
 
 from typing import Any, List
+import atexit
+import hashlib
 import os
+import subprocess
 import threading
 import time
 
@@ -17,7 +20,7 @@ import modules.globals
 import modules.processors.frame.core
 from modules import imread_unicode, imwrite_unicode
 from modules.core import update_status
-from modules.paths import MODELS_DIR
+from modules.paths import MODELS_DIR, ROOT_DIR
 from modules.processors.frame import _background_gpu as gpu
 from modules.processors.frame._onnx_enhancer import create_onnx_session
 from modules.typing import Face, Frame
@@ -37,6 +40,7 @@ WARMUP_PASSES = 3        # Repeats on a new scene, so its first frame is clean t
 SCENE_CUT_THRESHOLD = 30.0
 MAX_STATE_AGE_S = 1.0
 MAX_LIVE_SKIP = 5        # Background frames decoded at most per live frame
+LIVE_VIDEO_SIDE = 1920   # Larger background videos get a smaller copy for live use
 VIDEO_CACHE_SIZE = 32    # Must exceed how far export threads get out of order
 
 MATTING_SESSION: tuple[str, Any] | None = None  # (model name, session)
@@ -50,6 +54,7 @@ _IMAGE_CACHE: Any = None  # (key, fitted image or None)
 _LAST_ERROR: str | None = None
 _RETRY_AT: dict[str, float] = {}
 _GPU_FAILED = False
+_LOADER: threading.Thread | None = None
 
 
 def _report_once(message: str) -> None:
@@ -90,23 +95,73 @@ def pre_start() -> bool:
     return True
 
 
-def get_matting_session() -> tuple[str, Any]:
-    """The selected model as (name, session). Only one is kept in memory."""
+def _load_session(wanted: str) -> None:
+    """Load a model, then make it the current one. Caller holds THREAD_LOCK."""
     global MATTING_SESSION
-    wanted = PRECISE_MODEL if modules.globals.background_precise else FAST_MODEL
+    path = _obtain_model(wanted)
+    if path is None and wanted != FAST_MODEL:
+        _report_once(f"Could not obtain {wanted}, using the fast model instead.")
+        wanted = FAST_MODEL
+        if MATTING_SESSION is not None and MATTING_SESSION[0] == wanted:
+            return
+        path = _obtain_model(wanted)
+    if path is None:
+        raise FileNotFoundError(f"Could not obtain {wanted}")
+    session = create_onnx_session(path)
+    if MATTING_SESSION is not None:
+        _warm_up(session)
+    MATTING_SESSION = (wanted, session)
+
+
+def _warm_up(session: Any) -> None:
+    """The first runs of a session are slow: do them before it is used live."""
+    previous = PREVIOUS_FRAME_RESULT
+    if previous is None:
+        return
+    shape, _model, infer = previous[3]
+    try:
+        blank = gpu.blank(shape) if infer is _infer_gpu else np.zeros(shape, np.float32)
+        state = _fresh_state()
+        for _ in range(WARMUP_PASSES):
+            _foreground, _alpha, state = infer(session, blank, state)
+    except Exception as error:
+        print(f"[{NAME}] Warm-up skipped: {error}")
+
+
+def _load_in_background(wanted: str) -> None:
     with THREAD_LOCK:
         if MATTING_SESSION is not None and MATTING_SESSION[0] == wanted:
-            return MATTING_SESSION
-        path = _obtain_model(wanted)
-        if path is None and wanted != FAST_MODEL:
-            _report_once(f"Could not obtain {wanted}, using the fast model instead.")
-            wanted = FAST_MODEL
-            if MATTING_SESSION is not None and MATTING_SESSION[0] == wanted:
-                return MATTING_SESSION
-            path = _obtain_model(wanted)
-        if path is None:
-            raise FileNotFoundError(f"Could not obtain {wanted}")
-        MATTING_SESSION = (wanted, create_onnx_session(path))
+            return
+        try:
+            _load_session(wanted)
+        except Exception as error:
+            _RETRY_AT[wanted] = time.monotonic() + DOWNLOAD_RETRY_S
+            _report_once(f"Could not load {wanted}: {error}")
+
+
+def get_matting_session(wait: bool | None = None) -> tuple[str, Any]:
+    """The selected model as (name, session). Only one is kept in memory.
+
+    The live loop runs in its own thread. When another model is selected, it
+    keeps using the current one until the new one is loaded, so the picture
+    does not freeze. Everything else waits for the selected model.
+    """
+    global _LOADER
+    if wait is None:
+        wait = threading.current_thread() is threading.main_thread()
+    wanted = PRECISE_MODEL if modules.globals.background_precise else FAST_MODEL
+    current = MATTING_SESSION
+    if current is not None and current[0] == wanted:
+        return current
+    if current is not None and not wait:
+        retry_later = time.monotonic() < _RETRY_AT.get(wanted, 0.0)
+        if not retry_later and (_LOADER is None or not _LOADER.is_alive()):
+            _LOADER = threading.Thread(target=_load_in_background, args=(wanted,), daemon=True)
+            _LOADER.start()
+        return current
+    with THREAD_LOCK:
+        if MATTING_SESSION is None or MATTING_SESSION[0] != wanted:
+            _load_session(wanted)
         return MATTING_SESSION
 
 
@@ -299,13 +354,83 @@ _EXPORT_FRAME = 0
 VIDEO_LOCK = threading.Lock()
 
 
-def _open_video(current: LoopingVideo | None, cache_size: int = 1) -> LoopingVideo | None:
-    path = modules.globals.background_video_path
+def _open_video(path: str | None, current: LoopingVideo | None, cache_size: int = 1) -> LoopingVideo | None:
     if current is not None:
         if current.path == path:
             return current
         current.close()
     return LoopingVideo(path, cache_size) if path and os.path.isfile(path) else None
+
+
+# Background video -> file to play live: a smaller copy once it is ready.
+_LIVE_COPIES: dict[tuple, str] = {}
+# Not the system temp folder: other users may be able to write there.
+COPIES_DIR = os.path.join(ROOT_DIR, ".tmp", "backgrounds")
+_CONVERSION: subprocess.Popen | None = None
+
+
+def _stop_conversion() -> None:
+    if _CONVERSION is not None and _CONVERSION.poll() is None:
+        _CONVERSION.kill()
+
+
+atexit.register(_stop_conversion)
+
+
+def _make_smaller_copy(path: str, key: tuple, target: str) -> None:
+    global _CONVERSION
+    part = f"{target}.{os.getpid()}.part.mp4"
+    side = LIVE_VIDEO_SIDE
+    try:
+        update_status("Preparing a smaller copy of the background video...", NAME)
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        for encoder in (["h264_nvenc", "-cq", "21"], ["libx264", "-preset", "veryfast", "-crf", "20"]):
+            _CONVERSION = subprocess.Popen(
+                ["ffmpeg", "-y", "-v", "error", "-hwaccel", "auto", "-i", path, "-an",
+                 "-vf", f"scale={side}:{side}:force_original_aspect_ratio=decrease:force_divisible_by=2",
+                 "-pix_fmt", "yuv420p", "-c:v", *encoder, part],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            if _CONVERSION.wait() == 0:
+                os.replace(part, target)
+                _LIVE_COPIES[key] = target
+                update_status("Background video ready.", NAME)
+                return
+        print(f"[{NAME}] Could not convert {path}, playing it at full size.")
+    except OSError as error:
+        print(f"[{NAME}] Could not convert {path}: {error}")
+    finally:
+        if os.path.exists(part):
+            try:
+                os.remove(part)
+            except OSError:
+                pass
+
+
+def live_video_path() -> str | None:
+    """The file to play live. Starts the conversion of a large video if needed."""
+    path = modules.globals.background_video_path
+    if not path or not os.path.isfile(path):
+        return None
+    info = os.stat(path)
+    key = (path, info.st_mtime_ns, info.st_size)
+    known = _LIVE_COPIES.get(key)
+    if known is not None:
+        # The user may delete the copies at any time to free space.
+        return known if os.path.isfile(known) else path
+    _LIVE_COPIES[key] = path
+    capture = cv2.VideoCapture(path)
+    side = max(capture.get(cv2.CAP_PROP_FRAME_WIDTH), capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    capture.release()
+    if side > LIVE_VIDEO_SIDE:
+        name = hashlib.sha256(repr(key).encode()).hexdigest()[:24] + ".mp4"
+        target = os.path.join(COPIES_DIR, name)
+        if os.path.isfile(target):
+            _LIVE_COPIES[key] = target
+        else:
+            threading.Thread(target=_make_smaller_copy, args=(path, key, target), daemon=True).start()
+    return _LIVE_COPIES[key]
 
 
 def _start_export() -> None:
@@ -320,15 +445,21 @@ def _start_export() -> None:
         # Same choice as core.start().
         if modules.globals.background_mode == "video" and modules.globals.keep_fps:
             _EXPORT_FPS = detect_fps(modules.globals.target_path)
+    try:
+        # The whole export must use the selected model.
+        get_matting_session(wait=True)
+    except Exception:
+        pass  # Reported, and handled, when the first frame is processed
 
 
 def _video_background(width: int, height: int, export_frame: int | None) -> Frame | None:
     global _LIVE_VIDEO, _EXPORT_VIDEO
     with VIDEO_LOCK:
         if export_frame is None:
-            video = _LIVE_VIDEO = _open_video(_LIVE_VIDEO)
+            video = _LIVE_VIDEO = _open_video(live_video_path(), _LIVE_VIDEO)
         else:
-            video = _EXPORT_VIDEO = _open_video(_EXPORT_VIDEO, VIDEO_CACHE_SIZE)
+            video = _EXPORT_VIDEO = _open_video(
+                modules.globals.background_video_path, _EXPORT_VIDEO, VIDEO_CACHE_SIZE)
     if video is None:
         return None
     if export_frame is None:

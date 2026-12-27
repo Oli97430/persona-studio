@@ -82,7 +82,8 @@ class BackgroundTest(unittest.TestCase):
         background.process_frame(None, self.frame)
         settings.background_precise = True
         background.process_frame(None, self.frame)
-        self.assertEqual(fake_infer.states, [0, 1, 2, 0, 1, 2])
+        # Warm-up of the new session, then a fresh start: never state 3.
+        self.assertEqual(fake_infer.states, [0, 1, 2] * 3)
         self.assertEqual(background.MATTING_SESSION[0], background.PRECISE_MODEL)
 
     def test_missing_precise_model_falls_back_to_the_fast_one(self):
@@ -282,12 +283,120 @@ class BackgroundUITest(unittest.TestCase):
         self.assertEqual(settings.background_mode, "blur")
         self.assertEqual(self.window.cb_background.currentText(), "Blur")
 
-    def test_saved_image_that_disappeared_turns_the_mode_off(self):
+    def test_saved_image_that_disappeared_is_blurred_not_exposed(self):
         with open("switch_states.json", "w") as f:
             json.dump({"background_mode": "image", "background_image_path": "gone.png"}, f)
         ui.load_switch_states()
-        self.assertEqual(settings.background_mode, "none")
-        self.assertFalse(settings.fp_ui["background"])
+        self.assertTrue(settings.fp_ui["background"])
+        frame = np.random.default_rng(0).integers(0, 255, (120, 200, 3), np.uint8)
+        with patch.object(background, "get_matting_session", return_value=("fake", None)), \
+                patch.object(background, "_infer", fake_infer), \
+                patch.object(background, "PREVIOUS_FRAME_RESULT", None), \
+                patch.object(background, "update_status"):
+            fake_infer.states = []
+            result = background.process_frame(None, frame)
+        self.assertLess(result[:, 105:].std(), frame.std() / 5)
+
+
+    def test_language_choice_is_saved_and_used(self):
+        self.window.cb_language.setCurrentIndex(self.window.cb_language.findData("fr"))
+        settings.ui_language = None
+        ui.load_switch_states()
+        self.assertEqual(settings.ui_language, "fr")
+
+    def test_french_covers_the_whole_window(self):
+        with patch.object(ui, "_LANG", ui.LanguageManager("fr")):
+            missing = set()
+            original = ui._LANG._
+
+            def record(key, default=None):
+                if key not in ui._LANG.translations:
+                    missing.add(key)
+                return original(key, default)
+
+            with patch.object(ui._LANG, "_", record):
+                window = ui.MainWindow(lambda: None, lambda: None)
+                window.deleteLater()
+        self.assertEqual(missing, set())
+
+    def test_swap_switch_is_saved(self):
+        self.window.sw_swap_faces.setChecked(False)
+        settings.fp_ui = {}
+        ui.load_switch_states()
+        self.assertFalse(settings.fp_ui["face_swapper"])
+
+    def test_live_needs_a_source_only_when_swapping(self):
+        self.window._camera_indices = [0]
+        self.window.cb_camera.addItem("cam")
+        self.window.cb_camera.setCurrentIndex(0)
+        with patch.object(ui, "_open_webcam_preview") as live, patch.object(settings, "source_path", None):
+            self.window._on_live()
+            live.assert_not_called()
+            self.window.sw_swap_faces.setChecked(False)
+            self.window._on_live()
+            live.assert_called_once()
+
+
+class ProcessorOrderTest(unittest.TestCase):
+    def test_processors_keep_their_order_when_toggled(self):
+        from modules.processors.frame import core
+
+        def names():
+            return [m.__name__.split(".")[-1] for m in core.get_frame_processors_modules(settings.frame_processors)]
+
+        with patch.object(core, "FRAME_PROCESSORS_MODULES", []), \
+                patch.object(settings, "frame_processors", ["face_swapper"]), \
+                patch.object(settings, "fp_ui", {"background": True, "face_swapper": True}):
+            self.assertEqual(names(), ["face_swapper", "background"])
+            settings.fp_ui["face_swapper"] = False
+            self.assertEqual(names(), ["background"])
+            self.assertFalse(core.needs_faces(core.FRAME_PROCESSORS_MODULES))
+            settings.fp_ui.update(face_swapper=True, face_enhancer=True)
+            self.assertEqual(names(), ["face_swapper", "face_enhancer", "background"])
+
+
+class LiveWorkerTest(unittest.TestCase):
+    def test_no_frame_is_shown_without_its_background(self):
+        import queue
+        import threading
+        captured, shown, stop = queue.Queue(), queue.Queue(), threading.Event()
+        frame = np.zeros((48, 64, 3), np.uint8)
+        for _ in range(3):
+            captured.put(frame)
+        with patch.object(ui, "get_frame_processors_modules", return_value=[]), \
+                patch.multiple(settings, background_mode="blur", map_faces=False, source_path=None):
+            worker = ui._ProcessingWorker(captured, shown, stop, 30.0)
+            thread = threading.Thread(target=worker.run)
+            thread.start()
+            while not captured.empty():
+                pass
+            stop.set()
+            thread.join(5)
+        self.assertTrue(shown.empty())
+
+
+class LiveModelSwitchTest(unittest.TestCase):
+    def test_live_keeps_the_old_model_until_the_new_one_is_ready(self):
+        import threading
+        release = threading.Event()
+
+        def slow_create(path):
+            release.wait(5)
+            return path
+
+        with patch.object(background, "MATTING_SESSION", (background.FAST_MODEL, "fast")), \
+                patch.object(background, "_LOADER", None), \
+                patch.object(background, "_RETRY_AT", {}), \
+                patch.object(background, "PREVIOUS_FRAME_RESULT", None), \
+                patch.object(background, "_obtain_model", side_effect=lambda name: name), \
+                patch.object(background, "create_onnx_session", side_effect=slow_create) as create, \
+                patch.object(settings, "background_precise", True):
+            for _ in range(5):
+                self.assertEqual(background.get_matting_session(wait=False)[0], background.FAST_MODEL)
+            release.set()
+            background._LOADER.join(5)
+            self.assertEqual(background.get_matting_session(wait=False)[0], background.PRECISE_MODEL)
+            create.assert_called_once()
 
 
 class DownloadTest(unittest.TestCase):

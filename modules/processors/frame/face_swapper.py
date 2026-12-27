@@ -4,6 +4,7 @@ import insightface
 import logging
 import queue
 import threading
+from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import platform
 import modules.globals
@@ -11,7 +12,7 @@ import modules.processors.frame.core
 from insightface.utils import face_align
 from modules import imread_unicode, imwrite_unicode
 from modules.core import update_status
-from modules.face_analyser import get_one_face, get_many_faces, default_source_face
+from modules.face_analyser import get_one_face, get_photo_face, get_many_faces, default_source_face
 from modules.typing import Face, Frame
 from modules.utilities import (
     is_image,
@@ -27,6 +28,7 @@ import time
 FACE_SWAPPER = None
 THREAD_LOCK = threading.Lock()
 NAME = "DLC.FACE-SWAPPER"
+POISSON_MAX_SIDE = 128    # Larger faces are blended at this size
 
 # --- START: Added for Interpolation ---
 PREVIOUS_FRAME_RESULT = None # Stores the final processed frame from the previous step
@@ -108,6 +110,32 @@ def _fade_forehead(alpha: np.ndarray, origin_y: int, gradient: Tuple[int, int]) 
         alpha[first:stop] = alpha[first:stop] * weights[:, None]
 
 
+def _poisson_clone(swapped: np.ndarray, original: np.ndarray, mask: np.ndarray) -> np.ndarray:
+    """seamlessClone, solved at a reduced size for a large face.
+
+    Poisson blending only adds a smooth colour correction to the swapped face.
+    Upscaling that correction keeps all the detail, and costs far less.
+    """
+    height, width = mask.shape
+    scale = min(1.0, POISSON_MAX_SIDE / max(height, width))
+    if scale == 1.0:
+        x, y, w, h = cv2.boundingRect(mask)
+        return cv2.seamlessClone(swapped, original, mask, (x + w // 2, y + h // 2), cv2.NORMAL_CLONE)
+    size = (max(8, round(width * scale)), max(8, round(height * scale)))
+    small_swapped = cv2.resize(swapped, size, interpolation=cv2.INTER_AREA)
+    small_original = cv2.resize(original, size, interpolation=cv2.INTER_AREA)
+    small_mask = cv2.resize(mask, size, interpolation=cv2.INTER_AREA)
+    small_mask = np.where(small_mask > 127, np.uint8(255), np.uint8(0))
+    small_mask[[0, -1]] = 0
+    small_mask[:, [0, -1]] = 0
+    x, y, w, h = cv2.boundingRect(small_mask)
+    blended = cv2.seamlessClone(small_swapped, small_original, small_mask,
+                                (x + w // 2, y + h // 2), cv2.NORMAL_CLONE)
+    correction = cv2.subtract(blended, small_swapped, dtype=cv2.CV_16S)
+    correction = cv2.resize(correction, (width, height), interpolation=cv2.INTER_LINEAR)
+    return cv2.add(swapped, correction, dtype=cv2.CV_8U)
+
+
 def _apply_poisson_blend(swapped_frame: Frame, original_frame: Frame,
                          target_face: Face, affine_matrix: np.ndarray = None,
                          bgr_fake: np.ndarray = None,
@@ -157,14 +185,12 @@ def _apply_poisson_blend(swapped_frame: Frame, original_frame: Frame,
                         mx2, my2 = mx1 + bw - 1, my1 + bh - 1
                         # seamlessClone needs the cloned region off the border
                         if mx1 > 0 and my1 > 0 and mx2 < w - 1 and my2 < h - 1:
-                            mask = np.zeros((h, w), dtype=np.uint8)
-                            mask[py1:py2, px1:px2] = bin_roi
-                            center = (mx1 + bw // 2, my1 + bh // 2)
-                            blended = cv2.seamlessClone(swapped_frame, original_frame,
-                                                        mask, center, cv2.NORMAL_CLONE)
-                            np.copyto(swapped_frame[my1:my2 + 1, mx1:mx2 + 1],
-                                      blended[my1:my2 + 1, mx1:mx2 + 1],
-                                      where=mask[my1:my2 + 1, mx1:mx2 + 1, None].astype(bool))
+                            # One pixel of margin, for the same reason.
+                            area = np.s_[my1 - 1:my2 + 2, mx1 - 1:mx2 + 2]
+                            mask = np.zeros((bh + 2, bw + 2), dtype=np.uint8)
+                            mask[1:-1, 1:-1] = bin_roi[by:by + bh, bx:bx + bw]
+                            blended = _poisson_clone(swapped_frame[area], original_frame[area], mask)
+                            np.copyto(swapped_frame[area], blended, where=mask[..., None].astype(bool))
                             return swapped_frame
             except Exception:
                 pass  # fall through to the robust bbox-ellipse path below
@@ -399,10 +425,16 @@ _cuda_graph_session = {
     'ort_latent': None,
     'recorded': False,
 }
-# Serializes CUDA-graph replay. The io_binding + ort_input/ort_latent are
-# shared across threads and run_with_iobinding mutates GPU-side buffers;
-# concurrent calls would produce wrong output.
-_cuda_graph_lock = threading.Lock()
+# ONNX Runtime records one CUDA graph per calling thread, and a recording fails
+# if another model runs meanwhile. A single long-lived thread therefore records
+# once, instead of at every live start. It also serializes the replays, which
+# share their input and output buffers.
+_cuda_graph_thread = ThreadPoolExecutor(max_workers=1, thread_name_prefix="cuda-graph")
+
+
+def can_overlap_other_models() -> bool:
+    """True once the swap model is loaded, so that nothing is left to record."""
+    return FACE_SWAPPER is not None and not THREAD_LOCK.locked()
 
 
 class _CudaGraphSessionAdapter:
@@ -462,7 +494,7 @@ def _init_cuda_graph_session(model_path: str, swapper):
         io.bind_output(swapper.output_names[0], 'cuda', 0)
 
         # First run records the CUDA graph
-        sess.run_with_iobinding(io)
+        _cuda_graph_thread.submit(sess.run_with_iobinding, io).result()
 
         _cuda_graph_session['session'] = sess
         _cuda_graph_session['io_binding'] = io
@@ -488,12 +520,15 @@ def _init_cuda_graph_session(model_path: str, swapper):
 
 def _cuda_graph_swap_inference(blob: np.ndarray, latent: np.ndarray) -> np.ndarray:
     """Run swap model via CUDA graph replay — minimal CPU overhead."""
+    return _cuda_graph_thread.submit(_replay_cuda_graph, blob, latent).result()
+
+
+def _replay_cuda_graph(blob: np.ndarray, latent: np.ndarray) -> np.ndarray:
     cg = _cuda_graph_session
-    with _cuda_graph_lock:
-        cg['ort_input'].update_inplace(blob)
-        cg['ort_latent'].update_inplace(latent)
-        cg['session'].run_with_iobinding(cg['io_binding'])
-        return cg['io_binding'].get_outputs()[0].numpy()
+    cg['ort_input'].update_inplace(blob)
+    cg['ort_latent'].update_inplace(latent)
+    cg['session'].run_with_iobinding(cg['io_binding'])
+    return cg['io_binding'].get_outputs()[0].numpy()
 
 
 def _fast_paste_back(target_img: Frame, bgr_fake: np.ndarray, aimg: np.ndarray, M: np.ndarray,
@@ -1179,7 +1214,7 @@ def process_frames(
                     # Specific error for file reading failure
                     update_status(f"Error reading source image file {source_path}. Please check the path and file integrity.", NAME)
                 else:
-                    source_face = get_one_face(source_img)
+                    source_face = get_photo_face(source_img)
                     if source_face is None:
                         # Specific message for no face detected after successful read
                         update_status(f"Warning: Successfully read source image {source_path}, but no face was detected. Swaps will be skipped.", NAME)
@@ -1305,7 +1340,7 @@ def process_image(source_path: str, target_path: str, output_path: str) -> None:
                 if source_img is None:
                     update_status(f"Error: Could not read source image: {source_path}", NAME)
                     return
-                source_face = get_one_face(source_img)
+                source_face = get_photo_face(source_img)
                 if not source_face:
                     update_status(f"Error: No face found in source image: {source_path}", NAME)
                     return

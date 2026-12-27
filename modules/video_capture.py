@@ -13,6 +13,7 @@ if platform.system() == "Windows":
 class VideoCapturer:
     def __init__(self, device_index: int):
         self.device_index = device_index
+        self.device_name = ""
         self.frame_callback = None
         self._current_frame = None
         self._frame_ready = threading.Event()
@@ -32,6 +33,7 @@ class VideoCapturer:
                 raise ValueError(
                     f"Invalid device index {device_index}. Available devices: {len(devices)}"
                 )
+            self.device_name = devices[self.device_index]
 
     def start(self, width: int = 960, height: int = 540, fps: int = 60) -> bool:
         """Initialize and start video capture"""

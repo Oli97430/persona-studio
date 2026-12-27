@@ -30,6 +30,15 @@ ALLOWED_PROCESSORS = {
     'background'
 }
 
+# Order in which active processors run, whatever order they are switched on in.
+PROCESSOR_ORDER = ['face_swapper', 'face_enhancer', 'face_enhancer_gpen256', 'face_enhancer_gpen512', 'background']
+
+
+def needs_faces(frame_processors: List[ModuleType]) -> bool:
+    """False when only the background is replaced, so detection can be skipped."""
+    return any(not fp.__name__.endswith('.background') for fp in frame_processors)
+
+
 def load_frame_processor_module(frame_processor: str) -> Any:
     if frame_processor not in ALLOWED_PROCESSORS:
         print(f"Frame processor {frame_processor} is not allowed")
@@ -82,6 +91,11 @@ def set_frame_processors_modules_from_ui(frame_processors: List[str]) -> None:
             except Exception as e:
                  print(f"Warning: Error removing frame processor {frame_processor}: {e}")
 
+    FRAME_PROCESSORS_MODULES[:] = sorted(
+        FRAME_PROCESSORS_MODULES,
+        key=lambda module: PROCESSOR_ORDER.index(module.__name__.split('.')[-1]),
+    )
+
 def multi_process_frame(source_path: str, temp_frame_paths: List[str], process_frames: Callable[[str, List[str], Any], None], progress: Any = None) -> None:
     """Process frames in parallel with optimized batching and memory management."""
     max_workers = modules.globals.execution_threads
@@ -128,7 +142,7 @@ def process_video_in_memory(source_path: str, target_path: str, fps: float) -> b
     disk-based pipeline).
     """
     from modules import imread_unicode
-    from modules.face_analyser import get_one_face
+    from modules.face_analyser import get_photo_face
     from modules.utilities import (
         get_video_dimensions,
         estimate_frame_count,
@@ -142,7 +156,7 @@ def process_video_in_memory(source_path: str, target_path: str, fps: float) -> b
     if source_path and os.path.exists(source_path):
         source_img = imread_unicode(source_path)
         if source_img is not None:
-            source_face = get_one_face(source_img)
+            source_face = get_photo_face(source_img)
             del source_img
         if source_face is None:
             print("[DLC.CORE] Warning: No face detected in source image. "
@@ -339,7 +353,7 @@ def _run_pipe_pipeline(
             # so the work overlaps.
             detect_executor = ThreadPoolExecutor(max_workers=1)
             pending_detect = None
-            use_pipeline = not modules.globals.many_faces
+            use_pipeline = not modules.globals.many_faces and needs_faces(frame_processors)
 
             while True:
                 raw = reader.stdout.read(frame_size)
