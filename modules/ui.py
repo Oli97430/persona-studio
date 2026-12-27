@@ -28,6 +28,7 @@ import numpy as np
 import requests
 from PIL import Image, ImageOps
 from PySide6.QtCore import (
+    QFile,
     QObject,
     QSize,
     QThread,
@@ -47,6 +48,8 @@ from PySide6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QLabel,
+    QListWidget,
+    QListWidgetItem,
     QMainWindow,
     QMessageBox,
     QPushButton,
@@ -73,7 +76,7 @@ from modules.face_analyser import (
     reset_face_analyser,
     simplify_maps,
 )
-from modules import face_generator
+from modules import face_gallery, face_generator
 from modules.gettext import LanguageManager
 from modules.gpu_processing import gpu_cvt_color, gpu_flip, gpu_resize
 from modules.processors.frame.core import get_frame_processors_modules, needs_faces
@@ -150,7 +153,7 @@ QGroupBox::title {
     padding: 0 5px;
     color: #91afff;
 }
-QPushButton, QComboBox, QComboBox QAbstractItemView, QToolTip {
+QPushButton, QComboBox, QComboBox QAbstractItemView, QToolTip, QListWidget, QLineEdit {
     background-color: #242438;
     selection-background-color: #364a82;
     border: 1px solid #3a3a52;
@@ -224,6 +227,7 @@ FPS_UPDATE_INTERVAL_S = 0.5
 _MAPPER: Optional["MapperDialog"] = None
 _LIVE_MAPPER: Optional["LiveMapperDialog"] = None
 _FACE_CREATOR: Optional["FaceCreatorDialog"] = None
+_FACE_GALLERY: Optional["FaceGalleryDialog"] = None
 _LANG: Optional[LanguageManager] = None
 _BRIDGE: Optional["_UIBridge"] = None
 
@@ -681,24 +685,33 @@ class MainWindow(QMainWindow):
             layout.addLayout(buttons)
             return group, label, button, buttons
 
-        source, self.source_label, self.btn_select_source, buttons = panel(
+        source, self.source_label, self.btn_select_source, _buttons = panel(
             "Source Face", "Drop a face image", "Select a face",
             self._on_select_source, self._load_source,
         )
         self.btn_select_source.setToolTip(_("Choose the source face image to swap onto the target"))
         self.btn_random_face = QPushButton("✨")
         self.btn_random_face.setObjectName("icon")
-        self.btn_random_face.setFixedSize(40, 30)
+        self.btn_random_face.setFixedHeight(30)
         self.btn_random_face.setToolTip(_("Get a random face from thispersondoesnotexist.com"))
         self.btn_random_face.clicked.connect(self._on_random_face)
-        buttons.addWidget(self.btn_random_face)
+        # On a row of their own: next to "Select a face" they would cut its text.
+        more_buttons = QHBoxLayout()
+        source.layout().addLayout(more_buttons)
+        more_buttons.addWidget(self.btn_random_face)
         self.btn_create_face = QPushButton("☺")
         self.btn_create_face.setObjectName("icon")
-        self.btn_create_face.setFixedSize(40, 30)
+        self.btn_create_face.setFixedHeight(30)
         self.btn_create_face.setToolTip(
             _("Create a fictional face: sex, age, skin, hair, eyes..."))
         self.btn_create_face.clicked.connect(self._on_create_face)
-        buttons.addWidget(self.btn_create_face)
+        more_buttons.addWidget(self.btn_create_face)
+        self.btn_gallery = QPushButton("☰")
+        self.btn_gallery.setObjectName("icon")
+        self.btn_gallery.setFixedHeight(30)
+        self.btn_gallery.setToolTip(_("My saved faces"))
+        self.btn_gallery.clicked.connect(self._on_gallery)
+        more_buttons.addWidget(self.btn_gallery)
 
         self.btn_swap = QPushButton("↔")
         self.btn_swap.setObjectName("icon")
@@ -1149,6 +1162,13 @@ class MainWindow(QMainWindow):
             _FACE_CREATOR = FaceCreatorDialog(self)
         _FACE_CREATOR.show()
         _FACE_CREATOR.raise_()
+
+    def _on_gallery(self) -> None:
+        global _FACE_GALLERY
+        if _FACE_GALLERY is None:
+            _FACE_GALLERY = FaceGalleryDialog(self)
+        _FACE_GALLERY.show()
+        _FACE_GALLERY.raise_()
 
     def _on_random_face(self) -> None:
         if _PREVIEW is not None:
@@ -2045,6 +2065,8 @@ class FaceCreatorDialog(QDialog):
         os.makedirs(face_generator.OUTPUT_DIR, exist_ok=True)
         path = shutil.copy(self._paths[index], face_generator.OUTPUT_DIR)
         self._main._load_source(path)
+        if _FACE_GALLERY is not None and _FACE_GALLERY.isVisible():
+            _FACE_GALLERY.refresh()
         self._status.setText(_("Face in use, saved in the generated_faces folder."))
 
     def _stop(self) -> None:
@@ -2061,6 +2083,137 @@ class FaceCreatorDialog(QDialog):
         # Escape, the close button and close() all end here.
         self._stop()
         super().done(result)
+
+
+class FaceGalleryDialog(QDialog):
+    """The faces kept in the generated_faces folder: use, name or delete them."""
+
+    _PATH = Qt.ItemDataRole.UserRole
+
+    def __init__(self, main: "MainWindow"):
+        super().__init__(main)
+        self._main = main
+        self.setWindowTitle(_("My saved faces"))
+        self.resize(720, 560)
+        layout = QVBoxLayout(self)
+
+        self._list = QListWidget()
+        self._list.setViewMode(QListWidget.ViewMode.IconMode)
+        self._list.setResizeMode(QListWidget.ResizeMode.Adjust)
+        self._list.setMovement(QListWidget.Movement.Static)
+        self._list.setIconSize(QSize(150, 150))
+        self._list.setGridSize(QSize(166, 184))
+        self._list.setEditTriggers(QListWidget.EditTrigger.EditKeyPressed)
+        self._list.itemActivated.connect(lambda _item: self._use())
+        self._list.itemChanged.connect(self._on_renamed)
+        self._list.itemSelectionChanged.connect(self._show_buttons)
+        layout.addWidget(self._list, 1)
+
+        row = QHBoxLayout()
+        self._buttons = []
+        for text, action in (("Use this face", self._use), ("Rename", self._rename),
+                             ("Delete", self._delete)):
+            button = QPushButton(_(text))
+            # Enter must confirm a name, not press a button.
+            button.setAutoDefault(False)
+            button.clicked.connect(action)
+            row.addWidget(button)
+            self._buttons.append(button)
+        self._buttons[0].setObjectName("primary")
+        layout.addLayout(row)
+        self._status = QLabel("")
+        self._status.setWordWrap(True)
+        layout.addWidget(self._status)
+
+        # Pictures are read one at a time, so a large gallery opens at once.
+        self._thumbnails = QTimer(self)
+        self._thumbnails.timeout.connect(self._load_next_thumbnail)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self.refresh()
+
+    def refresh(self) -> None:
+        self._list.blockSignals(True)
+        self._list.clear()
+        for path in face_gallery.saved_faces():
+            item = QListWidgetItem(face_gallery.face_name(path) or _("Unnamed"))
+            item.setData(self._PATH, path)
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsEditable)
+            self._list.addItem(item)
+        self._list.blockSignals(False)
+        self._next_thumbnail = 0
+        self._thumbnails.start(0)
+        count = self._list.count()
+        self._status.setText(_("Double-click a face to use it.") if count
+                             else _("No saved face yet. Create one with the ☺ button."))
+        self._show_buttons()
+
+    def _load_next_thumbnail(self) -> None:
+        item = self._list.item(self._next_thumbnail)
+        if item is None:
+            self._thumbnails.stop()
+            return
+        self._next_thumbnail += 1
+        try:
+            icon = QIcon(render_image_preview(item.data(self._PATH), (150, 150)))
+        except (OSError, ValueError):
+            return    # Not a readable picture: the name alone stays
+        self._list.blockSignals(True)
+        item.setIcon(icon)
+        self._list.blockSignals(False)
+        self._list.viewport().update()
+
+    def _show_buttons(self) -> None:
+        for button in self._buttons:
+            button.setEnabled(bool(self._list.selectedItems()))
+
+    def _use(self) -> None:
+        self._main._load_source(self._list.currentItem().data(self._PATH))
+        self._status.setText(_("Face in use."))
+
+    def _rename(self) -> None:
+        self._list.editItem(self._list.currentItem())
+
+    def _on_renamed(self, item: QListWidgetItem) -> None:
+        path = item.data(self._PATH)
+        old_name = face_gallery.face_name(path)
+        new_path = path
+        if item.text() != (old_name or _("Unnamed")):
+            try:
+                new_path = face_gallery.rename_face(path, item.text())
+                self._status.setText(_("Name saved."))
+            except (OSError, ValueError) as error:
+                print(f"Could not rename the face: {error}")
+                self._status.setText(_("This name cannot be used."))
+        if modules.globals.source_path == path:
+            modules.globals.source_path = new_path
+        self._list.blockSignals(True)
+        item.setData(self._PATH, new_path)
+        item.setText(face_gallery.face_name(new_path) or _("Unnamed"))
+        self._list.blockSignals(False)
+
+    def _delete(self) -> None:
+        item = self._list.currentItem()
+        path = item.data(self._PATH)
+        if path == modules.globals.source_path:
+            self._status.setText(_("This face is in use: choose another one before deleting it."))
+            return
+        answer = QMessageBox.question(
+            self, _("Delete"), _("Move this face to the recycle bin?") + "\n" + item.text())
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        moved = QFile.moveToTrash(path)
+        if isinstance(moved, tuple):
+            moved = moved[0]
+        if moved:
+            row = self._list.row(item)
+            self._list.takeItem(row)
+            if row < self._next_thumbnail:
+                self._next_thumbnail -= 1
+            self._status.setText(_("Face moved to the recycle bin."))
+        else:
+            self._status.setText(_("Could not delete this face."))
 
 
 class MapperDialog(QDialog):

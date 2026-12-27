@@ -200,5 +200,18 @@
     "Click the face to use.": "Clique sur le visage à utiliser.",
     "The generator needs a Python with diffusers, transformers and accelerate.": "Le générateur a besoin d'un Python avec diffusers, transformers et accelerate.",
     "The generator failed. Close and reopen this window. Details: ": "Le générateur a échoué. Ferme et rouvre cette fenêtre. Détails : ",
-    "Face in use, saved in the generated_faces folder.": "Visage utilisé, enregistré dans le dossier generated_faces."
+    "Face in use, saved in the generated_faces folder.": "Visage utilisé, enregistré dans le dossier generated_faces.",
+    "My saved faces": "Mes visages enregistrés",
+    "Rename": "Renommer",
+    "Delete": "Supprimer",
+    "Unnamed": "Sans nom",
+    "Double-click a face to use it.": "Double-clique sur un visage pour l'utiliser.",
+    "No saved face yet. Create one with the ☺ button.": "Aucun visage enregistré. Crées-en un avec le bouton ☺.",
+    "Face in use.": "Visage utilisé.",
+    "Name saved.": "Nom enregistré.",
+    "This name cannot be used.": "Ce nom ne peut pas être utilisé.",
+    "This face is in use: choose another one before deleting it.": "Ce visage est utilisé : choisis-en un autre avant de le supprimer.",
+    "Move this face to the recycle bin?": "Mettre ce visage à la corbeille ?",
+    "Face moved to the recycle bin.": "Visage mis à la corbeille.",
+    "Could not delete this face.": "Impossible de supprimer ce visage."
 }
