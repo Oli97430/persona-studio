@@ -206,7 +206,6 @@
     "Delete": "Supprimer",
     "Unnamed": "Sans nom",
     "Double-click a face to use it.": "Double-clique sur un visage pour l'utiliser.",
-    "No saved face yet. Create one with the ☺ button.": "Aucun visage enregistré. Crées-en un avec le bouton ☺.",
     "Face in use.": "Visage utilisé.",
     "Name saved.": "Nom enregistré.",
     "This name cannot be used.": "Ce nom ne peut pas être utilisé.",
@@ -216,5 +215,19 @@
     "Could not delete this face.": "Impossible de supprimer ce visage.",
     "The live stopped: ": "Le direct s'est arrêté : ",
     "Could not read the picture whose background must be replaced": "Impossible de lire l'image dont l'arrière-plan doit être remplacé",
-    "Could not save the result: choose a .png or .jpg name, or another folder": "Impossible d'enregistrer le résultat : choisissez un nom en .png ou .jpg, ou un autre dossier"
+    "Could not save the result: choose a .png or .jpg name, or another folder": "Impossible d'enregistrer le résultat : choisissez un nom en .png ou .jpg, ou un autre dossier",
+    "No saved face yet. Create one with the Create button.": "Aucun visage enregistré. Crées-en un avec le bouton Créer.",
+    "Based on Deep-Live-Cam": "Basé sur Deep-Live-Cam",
+    "Offline": "Hors ligne",
+    "On air": "En direct",
+    "Stop": "Arrêter",
+    "Choose a face, then start the live": "Choisis un visage, puis lance le direct",
+    "The camera picture appears here. To change a photo or a video, add a target on the left.": "L'image de la caméra s'affiche ici. Pour modifier une photo ou une vidéo, ajoute une cible à gauche.",
+    "Close preview": "Fermer",
+    "Create": "Créer",
+    "Gallery": "Galerie",
+    "Face": "Visage",
+    "Export": "Export",
+    "Start live": "Lancer le direct",
+    "Starting the live...": "Démarrage du direct..."
 }

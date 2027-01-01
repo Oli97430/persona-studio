@@ -1,3 +1,2 @@
-name = 'Deep-Live-Cam'
-version = '2.2'
-edition = 'GitHub Edition'
+name = 'Persona Studio'
+version = '1.0'

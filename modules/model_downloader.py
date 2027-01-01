@@ -73,7 +73,7 @@ def _download(name: str, url: str, target: str, size: Optional[int]) -> bool:
     partial = target + ".part"
     resume_from = os.path.getsize(partial) if os.path.isfile(partial) else 0
 
-    headers = {"User-Agent": "Deep-Live-Cam"}
+    headers = {"User-Agent": "Persona-Studio"}
     if resume_from:
         headers["Range"] = f"bytes={resume_from}-"
 
