@@ -697,14 +697,16 @@ def swap_face(source_face: Face, target_face: Face, temp_frame: Frame) -> Frame:
 _SWAPS = threading.local()
 
 
-def take_swap_count() -> int:
-    """Faces really replaced by the calling thread since its previous call.
+def take_swap_counts() -> Tuple[int, int]:
+    """(replaced, found): faces really replaced by the calling thread since
+    its previous call, and faces found by process_frame_v2() in a live frame.
 
     A swap that cannot be done returns the frame as it came, real face
-    included: only this count tells the two apart.
+    included: only these counts tell the two apart.
     """
-    count, _SWAPS.count = getattr(_SWAPS, "count", 0), 0
-    return count
+    counts = getattr(_SWAPS, "count", 0), getattr(_SWAPS, "found", 0)
+    _SWAPS.count = _SWAPS.found = 0
+    return counts
 
 
 def paste_swapped_face(temp_frame: Frame, bgr_fake: np.ndarray, M: np.ndarray, target_face: Face) -> Frame:
@@ -1211,6 +1213,7 @@ def process_frame_v2(temp_frame: Frame, temp_frame_path: str = "") -> Frame:
     else:
         # Live stream or webcam processing (analyze faces on the fly)
         detected_faces = get_many_faces(processed_frame)
+        _SWAPS.found = len(detected_faces or ())
         if detected_faces:
             if modules.globals.many_faces:
                  source_face = default_source_face() # Use default source for all detected targets

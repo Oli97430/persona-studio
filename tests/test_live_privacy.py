@@ -31,15 +31,14 @@ class LivePrivacyTest(unittest.TestCase):
         self.faces = 1           # Found in the picture
         self.swapped = None      # Really replaced; None: every face found
         self.sent = []
-        self._count = 0
+        self._count = self._found = 0
         self.captured, self.shown, self.stop = queue.Queue(), queue.Queue(maxsize=2), threading.Event()
         processor = SimpleNamespace(
             NAME="DLC.FACE-SWAPPER", swap_face=self._swap, process_frame_v2=self._swap_mapped,
-            take_swap_count=self._take, apply_post_processing=lambda frame, _boxes: frame,
+            take_swap_counts=self._take, apply_post_processing=lambda frame, _boxes: frame,
             can_overlap_other_models=lambda: True)
         for patcher in (
             patch.object(ui, "get_frame_processors_modules", return_value=[processor]),
-            patch.object(ui, "detect_one_face_fast", lambda _f: self._face() if self.faces else None),
             patch.object(ui, "detect_many_faces_fast",
                          lambda _f: [self._face() for _ in range(self.faces)] or None),
             patch.object(ui, "needs_faces", return_value=True),
@@ -71,13 +70,15 @@ class LivePrivacyTest(unittest.TestCase):
         return frame
 
     def _swap_mapped(self, frame):
+        self._found = self.faces
         for _ in range(self.faces):
             self._swap(None, None, frame)
         return frame
 
     def _take(self):
-        count, self._count = self._count, 0
-        return count
+        counts = self._count, self._found
+        self._count = self._found = 0
+        return counts
 
     def send(self, number):
         """What the call receives for the camera picture ``number``."""
@@ -105,6 +106,18 @@ class LivePrivacyTest(unittest.TestCase):
 
     def test_one_real_face_among_several_is_enough(self):
         settings.many_faces, self.faces, self.swapped = True, 3, 2
+        self.assertEqual(self.send(1), BLURRED)
+        self.swapped = None
+        self.assertEqual(self.send(2), 2)
+
+    def test_someone_else_in_the_picture_is_enough_in_single_face_mode(self):
+        self.faces = 2    # Only one is swapped, maybe not the user's
+        self.assertEqual(self.send(1), BLURRED)
+        self.faces = 1
+        self.assertEqual(self.send(2), 2)
+
+    def test_a_face_without_a_match_is_enough_in_map_mode(self):
+        settings.map_faces, self.faces, self.swapped = True, 3, 2
         self.assertEqual(self.send(1), BLURRED)
         self.swapped = None
         self.assertEqual(self.send(2), 2)
@@ -137,16 +150,36 @@ class SwapCountTest(unittest.TestCase):
     def test_only_a_pasted_face_counts(self):
         frame = np.zeros((8, 8, 3), np.uint8)
         fake = np.zeros((4, 4, 3), np.uint8)
-        face_swapper.take_swap_count()
+        face_swapper.take_swap_counts()
         with patch.multiple(settings, opacity=1.0, mouth_mask=False, poisson_blend=False), \
                 patch.object(face_swapper, "_forehead_gradient", return_value=None):
             with patch.object(face_swapper, "_fast_paste_back", side_effect=ValueError):
                 face_swapper.paste_swapped_face(frame, fake, None, None)
-            self.assertEqual(face_swapper.take_swap_count(), 0)
+            self.assertEqual(face_swapper.take_swap_counts(), (0, 0))
             with patch.object(face_swapper, "_fast_paste_back", return_value=frame):
                 face_swapper.paste_swapped_face(frame, fake, None, None)
-            self.assertEqual(face_swapper.take_swap_count(), 1)
-            self.assertEqual(face_swapper.take_swap_count(), 0)
+            self.assertEqual(face_swapper.take_swap_counts(), (1, 0))
+            self.assertEqual(face_swapper.take_swap_counts(), (0, 0))
+
+    def test_mapped_faces_are_counted_even_when_no_target_matches(self):
+        faces = [SimpleNamespace(bbox=np.zeros(4), normed_embedding=np.eye(3)[i]) for i in range(3)]
+        mapped = {"source_faces": [object()], "target_embeddings": [np.eye(3)[1]]}
+        frame = np.zeros((8, 8, 3), np.uint8)
+
+        def swap(_source, _target, picture):
+            face_swapper._SWAPS.count = getattr(face_swapper._SWAPS, "count", 0) + 1
+            return picture
+
+        face_swapper.take_swap_counts()
+        with patch.multiple(settings, opacity=1.0, many_faces=False, target_path=None,
+                            source_target_map=[], simple_map=mapped), \
+                patch.object(face_swapper, "swap_face", swap), \
+                patch.object(face_swapper, "get_many_faces", return_value=faces):
+            face_swapper.process_frame_v2(frame)
+            self.assertEqual(face_swapper.take_swap_counts(), (1, 3))
+            mapped["target_embeddings"] = []
+            face_swapper.process_frame_v2(frame)
+            self.assertEqual(face_swapper.take_swap_counts(), (0, 3))
 
 
 class PauseButtonTest(unittest.TestCase):

@@ -48,13 +48,13 @@ class LiveOverlapTest(unittest.TestCase):
         processors = [
             SimpleNamespace(NAME="DLC.FACE-SWAPPER", swap_face=swap,
                             apply_post_processing=lambda frame, _boxes: frame,
-                            take_swap_count=lambda: 1, can_overlap_other_models=lambda: ready),
+                            take_swap_counts=lambda: (1, 0), can_overlap_other_models=lambda: ready),
             SimpleNamespace(NAME="DLC.FACE-ENHANCER-GPEN256", process_frame=enhance),
         ]
         face = SimpleNamespace(bbox=np.zeros(4))
         with patch.object(ui, "get_frame_processors_modules", return_value=processors), \
                 patch.object(ui, "needs_faces", return_value=True), \
-                patch.object(ui, "detect_one_face_fast", return_value=face), \
+                patch.object(ui, "detect_many_faces_fast", return_value=[face]), \
                 patch.object(ui, "masking_needs_landmarks", return_value=False), \
                 patch.multiple(settings, execution_providers=list(providers), source_path=None,
                                map_faces=False, many_faces=False, live_mirror=False,

@@ -79,8 +79,8 @@ from modules.capturer import get_video_frame, get_video_frame_total
 from modules.face_analyser import (
     add_blank_map,
     detect_many_faces_fast,
-    detect_one_face_fast,
     ensure_landmarks,
+    get_one_face,
     get_photo_face,
     get_unique_faces_from_target_image,
     get_unique_faces_from_target_video,
@@ -1123,8 +1123,8 @@ class MainWindow(QMainWindow):
         )
         self.sw_face_loss_blur = self._switch(
             "face_loss_blur", "Blur if the face is lost",
-            "Blur the whole Live picture while your face is not replaced: head turned, hand in "
-            "front of it, source photo without a face... Only when Swap faces is on.",
+            "Blur the whole Live picture while any face in it is not replaced: head turned, hand in "
+            "front of it, someone else in the picture... Only when Swap faces is on.",
         )
         for switch in (self.sw_virtual_camera, self.sw_face_loss_blur, self.sw_show_fps,
                        self.sw_async_swap):
@@ -1832,6 +1832,7 @@ class _ProcessingWorker(QThread):
         det_count = 0
         cached_target_face = None
         cached_many_faces = None
+        found = 0    # Faces in the picture, whether or not they are to be swapped
         det_interval = max(1, round(self._fps * 0.08))
 
         while not self._stop.is_set():
@@ -1862,7 +1863,7 @@ class _ProcessingWorker(QThread):
             active = list(frame_processors)
             for fp in active:
                 if fp.NAME == "DLC.FACE-SWAPPER":
-                    fp.take_swap_count()    # Count this frame's swaps only
+                    fp.take_swap_counts()    # Count this frame's swaps only
             if finishing is not None and not _can_overlap_stages(active):
                 finishing.result()
                 finishing = None
@@ -1904,12 +1905,15 @@ class _ProcessingWorker(QThread):
                 if not needs_faces(active):
                     cached_target_face = None
                     cached_many_faces = None
+                    found = 0
                 elif det_count % det_interval == 0:
+                    faces = detect_many_faces_fast(temp_frame) or []
+                    found = len(faces)
                     if modules.globals.many_faces:
                         cached_target_face = None
-                        cached_many_faces = detect_many_faces_fast(temp_frame)
+                        cached_many_faces = faces
                     else:
-                        cached_target_face = detect_one_face_fast(temp_frame)
+                        cached_target_face = get_one_face(temp_frame, faces)
                         cached_many_faces = None
 
                 cached_faces = None
@@ -1989,10 +1993,16 @@ class _ProcessingWorker(QThread):
                     else:
                         temp_frame = fp.process_frame_v2(temp_frame)
 
+            # A single face left as it is may be the user's own.
+            replaced = 0
+            for fp in active:
+                if fp.NAME == "DLC.FACE-SWAPPER":
+                    replaced, found_by_map = fp.take_swap_counts()
+                    if modules.globals.map_faces:
+                        found = found_by_map
             exposed = (
                 modules.globals.face_loss_blur and _swap_enabled() and modules.globals.opacity > 0
-                and sum(fp.take_swap_count() for fp in active if fp.NAME == "DLC.FACE-SWAPPER")
-                < max(1, len(cached_many_faces or ()))
+                and replaced < max(1, found)
             )
 
             # One frame at a time in the second stage: order is kept, and the

@@ -69,7 +69,6 @@ class CloseEventShutdownTest(unittest.TestCase):
         modules.globals.map_faces = False
         with patch.object(ui, "VideoCapturer", _StubCapture), \
              patch.object(ui, "get_frame_processors_modules", lambda *_: []), \
-             patch.object(ui, "detect_one_face_fast", lambda *_: None), \
              patch.object(ui, "detect_many_faces_fast", lambda *_: None), \
              patch.object(ui, "WORKER_SHUTDOWN_GRACE_MS", 50):
             window = ui.WebcamPreviewWindow(0)
@@ -127,7 +126,6 @@ class Slow:
 
 ui.VideoCapturer = Slow
 ui.get_frame_processors_modules = lambda *_: []
-ui.detect_one_face_fast = lambda *_: None
 ui.detect_many_faces_fast = lambda *_: None
 ui.WORKER_SHUTDOWN_GRACE_MS = 50
 modules.globals.source_path = None
@@ -191,7 +189,7 @@ class SourceReloadTest(unittest.TestCase):
 
                 class _Swapper:
                     NAME = "DLC.FACE-SWAPPER"
-                    take_swap_count = staticmethod(lambda: 1)
+                    take_swap_counts = staticmethod(lambda: (1, 0))
                     AsyncLiveSwapper = _Async
                     swap_face = staticmethod(record_swap)
 
@@ -213,7 +211,8 @@ class SourceReloadTest(unittest.TestCase):
                 ), patch.object(ui, "imread_unicode", lambda *_a, **_kw: _frame()), \
                      patch.object(ui, "get_photo_face", load_source), \
                      patch.object(ui, "get_frame_processors_modules", lambda *_: [_Swapper]), \
-                     patch.object(ui, "detect_one_face_fast", lambda *_: object()):
+                     patch.object(ui, "get_one_face", lambda _f, faces: faces[0]), \
+                     patch.object(ui, "detect_many_faces_fast", lambda *_: [object()]):
                     worker = ui._ProcessingWorker(capture_q, processed_q, stop, 10.0)
                     worker.start()
                     try:
@@ -274,7 +273,6 @@ class SourceReloadTest(unittest.TestCase):
         with patch.object(ui, "imread_unicode", fake_imread), \
              patch.object(ui, "get_photo_face", lambda *_: object()), \
              patch.object(ui, "get_frame_processors_modules", lambda *_: []), \
-             patch.object(ui, "detect_one_face_fast", lambda *_: None), \
              patch.object(ui, "detect_many_faces_fast", lambda *_: None), \
              patch.object(ui, "update_status", lambda *_: None):
             worker = ui._ProcessingWorker(capture_q, processed_q, stop, 30.0)
@@ -375,7 +373,7 @@ class AsyncSwapWorkerTest(unittest.TestCase):
 
         class _Swapper:
             NAME = "DLC.FACE-SWAPPER"
-            take_swap_count = staticmethod(lambda: 1)
+            take_swap_counts = staticmethod(lambda: (1, 0))
             AsyncLiveSwapper = _Async
 
             @staticmethod
@@ -413,7 +411,8 @@ class AsyncSwapWorkerTest(unittest.TestCase):
         with patch.object(ui, "imread_unicode", lambda *_a, **_kw: _frame()), \
              patch.object(ui, "get_photo_face", lambda *_: object()), \
              patch.object(ui, "get_frame_processors_modules", lambda *_: [_Swapper]), \
-             patch.object(ui, "detect_one_face_fast", lambda *_: next(detections)), \
+             patch.object(ui, "get_one_face", lambda _f, faces: faces[0]), \
+             patch.object(ui, "detect_many_faces_fast", lambda *_: [next(detections)]), \
              patch.object(ui, "update_status", lambda *_: None), \
              patch.object(ui, "ASYNC_SWAP_FACE_LOSS_GRACE_S", 0.2):
             # At 10 fps the detector runs on every frame.
@@ -455,7 +454,7 @@ class AsyncSwapWorkerTest(unittest.TestCase):
 
         class _Swapper:
             NAME = "DLC.FACE-SWAPPER"
-            take_swap_count = staticmethod(lambda: 1)
+            take_swap_counts = staticmethod(lambda: (1, 0))
             AsyncLiveSwapper = _Async
 
             @staticmethod
@@ -486,7 +485,8 @@ class AsyncSwapWorkerTest(unittest.TestCase):
         with patch.object(ui, "imread_unicode", lambda *_a, **_kw: _frame()), \
              patch.object(ui, "get_photo_face", lambda *_: object()), \
              patch.object(ui, "get_frame_processors_modules", lambda *_: [_Swapper]), \
-             patch.object(ui, "detect_one_face_fast", lambda *_: next(detections)), \
+             patch.object(ui, "get_one_face", lambda _f, faces: faces[0]), \
+             patch.object(ui, "detect_many_faces_fast", lambda *_: [next(detections)]), \
              patch.object(ui, "update_status", lambda *_: None):
             # At 30 fps the detector runs on every second single-face frame.
             worker = ui._ProcessingWorker(capture_q, processed_q, stop, 30.0)

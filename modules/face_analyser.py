@@ -219,21 +219,6 @@ def get_many_faces(frame: Frame) -> Any:
     except IndexError:
         return None
 
-def detect_one_face_fast(frame: Frame) -> Any:
-    """Detection-only — skips landmark and recognition models.
-
-    Returns a Face with bbox, kps, det_score (enough for face swap).
-    ~10ms vs ~16ms for full get_one_face() at 1080p.
-    """
-    from insightface.app.common import Face
-    fa = get_face_analyser()
-    bboxes, kpss = fa.det_model.detect(frame, max_num=0, metric='default')
-    if bboxes.shape[0] == 0:
-        return None
-    idx = int(bboxes[:, 0].argmin())
-    return Face(bbox=bboxes[idx, :4], kps=kpss[idx], det_score=bboxes[idx, 4])
-
-
 def detect_many_faces_fast(frame: Frame) -> Any:
     """Detection-only multi-face — skips landmark and recognition."""
     from insightface.app.common import Face
@@ -248,7 +233,7 @@ def detect_many_faces_fast(frame: Frame) -> Any:
 def ensure_landmarks(frame: Frame, faces: Any) -> None:
     """Run the 2d106 landmark model in-place on faces that lack it.
 
-    The fast webcam path (detect_one_face_fast / detect_many_faces_fast)
+    The fast webcam path (detect_many_faces_fast)
     produces detection-only Face objects with no ``landmark_2d_106``.
     Face masking needs those landmarks, so add them on demand only when
     the feature is active — keeping the fast path fast otherwise.
