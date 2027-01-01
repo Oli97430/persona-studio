@@ -213,5 +213,8 @@
     "This face is in use: choose another one before deleting it.": "Ce visage est utilisé : choisis-en un autre avant de le supprimer.",
     "Move this face to the recycle bin?": "Mettre ce visage à la corbeille ?",
     "Face moved to the recycle bin.": "Visage mis à la corbeille.",
-    "Could not delete this face.": "Impossible de supprimer ce visage."
+    "Could not delete this face.": "Impossible de supprimer ce visage.",
+    "The live stopped: ": "Le direct s'est arrêté : ",
+    "Could not read the picture whose background must be replaced": "Impossible de lire l'image dont l'arrière-plan doit être remplacé",
+    "Could not save the result: choose a .png or .jpg name, or another folder": "Impossible d'enregistrer le résultat : choisissez un nom en .png ou .jpg, ou un autre dossier"
 }

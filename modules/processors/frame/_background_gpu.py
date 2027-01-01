@@ -81,7 +81,8 @@ def composite(
         thumb = F.interpolate(small, (18, 32), mode="area").mul(255.0)
         foreground, alpha = run_matting(rgb, thumb[0].permute(1, 2, 0).cpu().numpy())
         # Upscale only the colour correction, to keep the frame's full detail.
-        clean = image.add_(_resize((foreground - rgb).flip(1), height, width)).clamp_(0, 1)
+        # Not in place: ``small`` is ``image`` itself when the frame is small enough.
+        clean = (image + _resize((foreground - rgb).flip(1), height, width)).clamp_(0, 1)
         full_alpha = _resize(alpha, height, width).clamp(0, 1)
 
         if background is None:

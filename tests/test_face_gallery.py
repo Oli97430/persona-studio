@@ -1,4 +1,6 @@
 import os
+import shutil
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -100,6 +102,29 @@ class GalleryTest(unittest.TestCase):
                 gallery._delete()
             trash.assert_called_once_with(path)
         self.assertEqual(gallery._list.count(), 0)
+
+    def test_face_in_use_is_recognised_however_its_path_is_written(self):
+        """File dialogs and drag and drop write C:/..., the gallery C:\\..."""
+        path = self.add("face_1.png")
+        gallery = self.open_gallery()
+        gallery._list.setCurrentRow(0)
+        modules.globals.source_path = path.replace(os.sep, "/")
+        with patch.object(ui.QFile, "moveToTrash", return_value=True) as trash, \
+                patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
+            gallery._delete()
+        trash.assert_not_called()
+        gallery._list.item(0).setText("Léa")
+        self.assertTrue(os.path.exists(modules.globals.source_path))
+        self.assertEqual(os.path.basename(modules.globals.source_path), "Léa.png")
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_no_saved_picture_can_be_committed(self):
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        if not os.path.exists(os.path.join(root, ".git")):
+            self.skipTest("not a git checkout")
+        names = [f"generated_faces/x{ext}" for ext in modules.globals.IMAGE_EXTENSIONS]
+        ignored = subprocess.run(["git", "check-ignore", *names], cwd=root, capture_output=True, text=True)
+        self.assertEqual(ignored.stdout.split(), names)
 
     def test_unreadable_picture_does_not_stop_the_others(self):
         with open(os.path.join(self.folder, "bad.png"), "wb") as file:

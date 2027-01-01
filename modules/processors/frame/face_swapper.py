@@ -430,6 +430,7 @@ _cuda_graph_session = {
 # once, instead of at every live start. It also serializes the replays, which
 # share their input and output buffers.
 _cuda_graph_thread = ThreadPoolExecutor(max_workers=1, thread_name_prefix="cuda-graph")
+CUDA_RECORD_ATTEMPTS = 3
 
 
 def can_overlap_other_models() -> bool:
@@ -474,48 +475,54 @@ def _init_cuda_graph_session(model_path: str, swapper):
     with near-zero CPU overhead on subsequent runs.  Requires static input
     shapes (inswapper is always 1x3x128x128 + 1x512).
     """
+    for attempt in range(1, CUDA_RECORD_ATTEMPTS + 1):
+        try:
+            _record_cuda_graph(model_path, swapper)
+            print(f"[{NAME}] CUDA graph session initialized (swap model)", flush=True)
+            return
+        except Exception as e:
+            # Another model, such as the detector of a live, may have run meanwhile.
+            _cuda_graph_session['recorded'] = False
+            print(f"[{NAME}] CUDA graph init failed ({attempt}/{CUDA_RECORD_ATTEMPTS}): {e}")
+    print(f"[{NAME}] Using the standard session")
+
+
+def _record_cuda_graph(model_path: str, swapper):
     import onnxruntime as ort
-    try:
-        providers = [('CUDAExecutionProvider', {'enable_cuda_graph': '1'})]
-        sess = ort.InferenceSession(model_path, providers=providers)
+    providers = [('CUDAExecutionProvider', {'enable_cuda_graph': '1'})]
+    sess = ort.InferenceSession(model_path, providers=providers)
 
-        # Pre-allocate GPU buffers with correct shapes
-        inp_shape = (1, 3, swapper.input_size[1], swapper.input_size[0])
-        latent_shape = (1, 512)
-        dummy_inp = np.zeros(inp_shape, dtype=np.float32)
-        dummy_lat = np.zeros(latent_shape, dtype=np.float32)
+    # Pre-allocate GPU buffers with correct shapes
+    inp_shape = (1, 3, swapper.input_size[1], swapper.input_size[0])
+    latent_shape = (1, 512)
+    dummy_inp = np.zeros(inp_shape, dtype=np.float32)
+    dummy_lat = np.zeros(latent_shape, dtype=np.float32)
 
-        ort_input = ort.OrtValue.ortvalue_from_numpy(dummy_inp, 'cuda', 0)
-        ort_latent = ort.OrtValue.ortvalue_from_numpy(dummy_lat, 'cuda', 0)
+    ort_input = ort.OrtValue.ortvalue_from_numpy(dummy_inp, 'cuda', 0)
+    ort_latent = ort.OrtValue.ortvalue_from_numpy(dummy_lat, 'cuda', 0)
 
-        io = sess.io_binding()
-        io.bind_ortvalue_input(swapper.input_names[0], ort_input)
-        io.bind_ortvalue_input(swapper.input_names[1], ort_latent)
-        io.bind_output(swapper.output_names[0], 'cuda', 0)
+    io = sess.io_binding()
+    io.bind_ortvalue_input(swapper.input_names[0], ort_input)
+    io.bind_ortvalue_input(swapper.input_names[1], ort_latent)
+    io.bind_output(swapper.output_names[0], 'cuda', 0)
 
-        # First run records the CUDA graph
+    # First run records the CUDA graph
+    with modules.globals.cuda_record_lock:
         _cuda_graph_thread.submit(sess.run_with_iobinding, io).result()
 
-        _cuda_graph_session['session'] = sess
-        _cuda_graph_session['io_binding'] = io
-        _cuda_graph_session['ort_input'] = ort_input
-        _cuda_graph_session['ort_latent'] = ort_latent
-        _cuda_graph_session['recorded'] = True
+    _cuda_graph_session['session'] = sess
+    _cuda_graph_session['io_binding'] = io
+    _cuda_graph_session['ort_input'] = ort_input
+    _cuda_graph_session['ort_latent'] = ort_latent
+    _cuda_graph_session['recorded'] = True
 
-        # Wrap swapper.session in an adapter instead of rebinding
-        # session.run. insightface's INSwapper.get() reads .run via the
-        # session attribute, so either works; the adapter survives any
-        # later attribute reads on the session and keeps the original
-        # session object untouched.
-        if not isinstance(swapper.session, _CudaGraphSessionAdapter):
-            swapper.session = _CudaGraphSessionAdapter(swapper.session)
-
-        import sys
-        print(f"[{NAME}] CUDA graph session initialized (swap model)")
-        sys.stdout.flush()
-    except Exception as e:
-        print(f"[{NAME}] CUDA graph init failed, using standard session: {e}")
-        _cuda_graph_session['recorded'] = False
+    # Wrap swapper.session in an adapter instead of rebinding
+    # session.run. insightface's INSwapper.get() reads .run via the
+    # session attribute, so either works; the adapter survives any
+    # later attribute reads on the session and keeps the original
+    # session object untouched.
+    if not isinstance(swapper.session, _CudaGraphSessionAdapter):
+        swapper.session = _CudaGraphSessionAdapter(swapper.session)
 
 
 def _cuda_graph_swap_inference(blob: np.ndarray, latent: np.ndarray) -> np.ndarray:

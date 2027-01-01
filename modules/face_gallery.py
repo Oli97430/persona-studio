@@ -28,6 +28,14 @@ def face_name(path: str) -> str:
     return "" if _AUTOMATIC_NAME.fullmatch(stem) else stem
 
 
+def is_in_use(path: str) -> bool:
+    """Whether this is the source face, however its path is written."""
+    try:
+        return os.path.samefile(path, modules.globals.source_path)
+    except (OSError, TypeError):
+        return False    # No source, or one of the files is gone
+
+
 def rename_face(path: str, name: str) -> str:
     """Rename the file and return its new path. Never replaces another face."""
     name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', " ", name)

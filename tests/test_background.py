@@ -13,7 +13,7 @@ from PySide6.QtWidgets import QApplication
 
 import modules.globals as settings
 from modules import ui
-from modules.processors.frame import background
+from modules.processors.frame import background, core
 
 
 def fake_infer(session, rgb, state):
@@ -35,6 +35,7 @@ class BackgroundTest(unittest.TestCase):
         self.enterContext(patch.object(background, "_LAST_ERROR", None))
         self.obtain = self.enterContext(patch.object(background, "_obtain_model", side_effect=lambda name: name))
         self.enterContext(patch.object(background, "PREVIOUS_FRAME_RESULT", None))
+        self.enterContext(patch.object(background, "_EXPORT_STATE", None))
         self.enterContext(patch.object(background, "_IMAGE_CACHE", None))
         self.enterContext(patch.object(background, "update_status"))
         self.enterContext(patch.multiple(settings, background_mode="none", background_image_path=None,
@@ -124,6 +125,121 @@ class BackgroundTest(unittest.TestCase):
             self.assertFalse(background._GPU_FAILED)
             self.assertLess(np.abs(results[0] - results[1]).mean(), 1.0)
 
+    @unittest.skipUnless(background.gpu.HAS_CUDA, "needs a CUDA GPU")
+    def test_gpu_blurs_the_filmed_background_whatever_the_frame_size(self):
+        import torch
+
+        def white_foreground(session, rgb, state):
+            """What the model says of the background must not matter."""
+            return torch.ones_like(rgb), torch.zeros_like(rgb[:, :1]), state
+
+        settings.background_mode = "blur"
+        with patch.object(background.gpu, "is_supported", return_value=True), \
+                patch.object(background, "_infer_gpu", white_foreground):
+            for size in ((540, 960), (720, 1280)):
+                result = background.process_frame(None, np.full((*size, 3), 100, np.uint8))
+                np.testing.assert_allclose(result, 100, atol=1)
+        self.assertFalse(background._GPU_FAILED)
+
+    def test_live_frames_do_not_disturb_an_export(self):
+        self._make_video(frames=10, fps=10)
+        live = 255 - self.frame
+        for _ in range(2):
+            with patch.object(background, "detect_fps", return_value=10.0):
+                core._reset_video_state([background])
+                shown = []
+                for _ in range(4):
+                    with patch.object(background, "_video_background", return_value=self.frame):
+                        background.process_frame(None, live)
+                    fake_infer.states.clear()
+                    shown.append(self._shown(background.process_frame(None, self.frame, target_face=None)))
+            self.assertEqual(shown, [0, 1, 2, 3])
+            # The export went on from its own state, not the live's.
+            self.assertEqual(len(fake_infer.states), 1)
+
+    def test_slow_export_keeps_the_state(self):
+        settings.background_mode = "color"
+        background.start_export()
+        with patch.object(background, "MAX_STATE_AGE_S", -1.0):    # Every frame is too old
+            for _ in range(3):
+                background.process_frame(None, self.frame, target_face=None)
+            self.assertEqual(len(fake_infer.states), background.WARMUP_PASSES + 2)
+            fake_infer.states.clear()
+            for _ in range(2):
+                background.process_frame(None, self.frame)
+            self.assertEqual(len(fake_infer.states), 2 * background.WARMUP_PASSES)
+
+    def _export_picture(self, folder, output_name):
+        import modules.core as app
+        target = os.path.join(folder, "room.png")
+        cv2.imwrite(target, self.frame)
+        output = os.path.join(folder, output_name)
+        settings.background_mode = "color"
+        with patch.object(app, "get_frame_processors_modules", return_value=[background]), \
+                patch.object(app, "update_status") as status, \
+                patch.multiple(settings, target_path=target, output_path=output, source_path=None,
+                               nsfw_filter=False, execution_providers=["CPUExecutionProvider"]):
+            app.start()
+        self.assertTrue(os.path.exists(target))
+        return output, status.call_args.args[0]
+
+    def test_failed_picture_export_never_leaves_the_real_background(self):
+        with tempfile.TemporaryDirectory() as folder:
+            output, status = self._export_picture(folder, "out.png")
+            self.assertTrue(os.path.exists(output))
+            self.assertIn("succeed", status)
+            for name in ("out.jfif", "out.heic"):
+                output, status = self._export_picture(folder, name)
+                self.assertFalse(os.path.exists(output), name)
+                self.assertIn("Could not save", status)
+            # Over the original itself: it is kept, but the failure is told.
+            with patch.object(background, "imwrite_unicode", return_value=False):
+                _output, status = self._export_picture(folder, "room.png")
+            self.assertIn("Could not save", status)
+
+    def test_failed_frame_stops_the_video_export(self):
+        settings.background_mode = "color"
+        with tempfile.TemporaryDirectory() as folder, patch.object(settings, "execution_threads", 2):
+            paths = [os.path.join(folder, f"{n:04d}.png") for n in range(1, 4)]
+            for path in paths:
+                cv2.imwrite(path, self.frame)
+            background.process_video(None, paths)
+            with patch.object(background, "imwrite_unicode", return_value=False), \
+                    self.assertRaises(RuntimeError):
+                background.process_video(None, paths)
+
+    def test_quitting_stops_every_conversion(self):
+        import subprocess
+        import sys
+        import threading
+        import time
+        real, started = subprocess.Popen, []
+
+        def slow(*_args, **_kwargs):
+            started.append(real([sys.executable, "-c", "import time; time.sleep(30)"]))
+            return started[-1]
+
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.object(background, "_QUITTING", False), \
+                patch.object(background.subprocess, "Popen", side_effect=slow):
+            threads = [threading.Thread(target=background._make_smaller_copy,
+                                        args=(name, (name,), os.path.join(folder, name)))
+                       for name in ("a.mp4", "b.mp4")]
+            try:
+                for thread in threads:
+                    thread.start()
+                deadline = time.monotonic() + 5
+                while len(background._CONVERSIONS) < 2 and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                background._stop_conversions()
+                for thread in threads:
+                    thread.join(5)
+                self.assertEqual([process.poll() is not None for process in started], [True, True])
+            finally:
+                for process in started:
+                    process.kill()
+                    process.wait()
+
     def _make_video(self, frames=10, fps=10):
         """Frame n is a flat grey of level 20 * n + 10."""
         folder = self.enterContext(tempfile.TemporaryDirectory(ignore_cleanup_errors=True))
@@ -147,8 +263,8 @@ class BackgroundTest(unittest.TestCase):
     def test_video_export_keeps_real_speed_loops_and_restarts(self):
         self._make_video(frames=10, fps=10)
         for _ in range(2):
-            background.PREVIOUS_FRAME_RESULT = None  # What the export does before each video
             with patch.object(background, "detect_fps", return_value=20.0):
+                core._reset_video_state([background])  # What the export does before each video
                 shown = [self._shown(background.process_frame(None, self.frame, target_face=None))
                          for _ in range(44)]
             # 20 fps target, 10 fps background: each frame shows twice.
@@ -157,7 +273,7 @@ class BackgroundTest(unittest.TestCase):
     def test_video_export_accepts_frames_out_of_order(self):
         self._make_video(frames=10, fps=10)
         with patch.object(background, "detect_fps", return_value=10.0):
-            background._start_export()
+            background.start_export()
         order = [2, 0, 1, 5, 3, 4, 7, 6]
         shown = {n: self._shown(background.replace_background(self.frame, False, n)) for n in order}
         self.assertEqual(shown[2], 2)
@@ -400,6 +516,54 @@ class LiveModelSwitchTest(unittest.TestCase):
 
 
 class DownloadTest(unittest.TestCase):
+    def test_a_window_event_during_the_download_message_does_not_freeze(self):
+        """The status line handles waiting events, and one may refresh the preview."""
+        import threading
+        nested = []
+
+        def report(*_args):
+            if not nested:
+                nested.append(None)
+                nested[0] = background.get_matting_session()
+
+        def download(_name, _url, path, _size):
+            with open(path, "wb") as file:
+                file.write(b"x")
+            return True
+
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.object(background, "MODELS_DIR", folder), \
+                patch.object(background, "MODEL_SIZES", dict.fromkeys(background.MODEL_SIZES, 1)), \
+                patch.object(background, "MATTING_SESSION", None), \
+                patch.object(background, "_RETRY_AT", {}), \
+                patch.object(settings, "background_precise", False), \
+                patch.object(background, "create_onnx_session", side_effect=lambda path: path) as create, \
+                patch.object(background, "update_status", side_effect=report), \
+                patch("modules.model_downloader._download", side_effect=download) as downloads:
+            thread = threading.Thread(target=background.get_matting_session, daemon=True)
+            thread.start()
+            thread.join(5)
+            self.assertFalse(thread.is_alive(), "frozen")
+            self.assertEqual(nested[0][0], background.FAST_MODEL)
+            downloads.assert_called_once()
+            create.assert_called_once()
+
+    def test_preview_refresh_waits_for_the_one_in_progress(self):
+        _app = QApplication.instance() or QApplication([])
+        window = ui.PreviewWindow()
+        self.addCleanup(window.deleteLater)
+        frames = []
+
+        def render(number):
+            frames.append(number)
+            window.refresh_frame(number + 1)    # The slider moved meanwhile
+
+        with patch.object(window, "_render_frame", side_effect=render):
+            window.refresh_frame(3)
+            self.assertEqual(frames, [3])
+            self.assertTrue(window.refresh_timer.isActive())
+            window.refresh_timer.stop()
+
     def test_failed_download_is_not_retried_for_every_frame(self):
         with tempfile.TemporaryDirectory() as folder, \
                 patch.object(background, "MODELS_DIR", folder), \

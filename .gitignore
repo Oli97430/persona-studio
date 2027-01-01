@@ -8,6 +8,7 @@ __pycache__/
 *.backup
 tf_env/
 *.png
+generated_faces/
 *.mp4
 *.mkv
 

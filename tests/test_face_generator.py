@@ -49,6 +49,16 @@ class PromptTest(unittest.TestCase):
             {"Hair color": "Blond", "Skin": "Dark"}, 4, random.Random(1))
         self.assertLessEqual(set(countries), set(face_generator._COUNTRIES["Dark"]))
 
+    def test_a_beard_alone_describes_a_man(self):
+        for label in ("Stubble", "Mustache", "Short beard", "Full beard"):
+            for seed in range(20):
+                prompt, avoid = face_generator.build_prompt({"Beard": label}, 30, random.Random(seed))
+                self.assertIn(face_generator.CRITERIA["Beard"][label], prompt)
+                self.assertNotIn("beard", avoid)
+        sexes = {"woman" in face_generator.build_prompt({"Beard": "No beard"}, 30, random.Random(seed))[0]
+                 for seed in range(20)}
+        self.assertEqual(sexes, {True, False})
+
     def test_only_adults(self):
         self.assertIn("18 year old adult", self.prompt(age=5))
 

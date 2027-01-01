@@ -44,10 +44,12 @@ LIVE_VIDEO_SIDE = 1920   # Larger background videos get a smaller copy for live 
 VIDEO_CACHE_SIZE = 32    # Must exceed how far export threads get out of order
 
 MATTING_SESSION: tuple[str, Any] | None = None  # (model name, session)
-# (recurrent tensors, thumbnail, timestamp, frame shape, model name). The video pipeline resets any
-# processor attribute with this name before each video.
+# (recurrent tensors, thumbnail, timestamp, (frame shape, model name, code path)), for live and
+# previews. The video pipeline resets any processor attribute with this name before each video.
 PREVIOUS_FRAME_RESULT = None
-THREAD_LOCK = threading.Lock()
+_EXPORT_STATE = None     # The same for an export, which may run while the live is open
+# Reentrant: reporting a download handles window events, which may need the model too.
+THREAD_LOCK = threading.RLock()
 STATE_LOCK = threading.Lock()
 
 _IMAGE_CACHE: Any = None  # (key, fitted image or None)
@@ -65,16 +67,24 @@ def _report_once(message: str) -> None:
         update_status(message, NAME)
 
 
+def _is_downloaded(name: str) -> bool:
+    path = os.path.join(MODELS_DIR, name)
+    return os.path.isfile(path) and os.path.getsize(path) == MODEL_SIZES[name]
+
+
 def _obtain_model(name: str) -> str | None:
     from modules.model_downloader import _download
 
     path = os.path.join(MODELS_DIR, name)
-    if os.path.isfile(path) and os.path.getsize(path) == MODEL_SIZES[name]:
+    if _is_downloaded(name):
         return path
     # Called for every live frame: do not hammer the network while offline.
     if time.monotonic() < _RETRY_AT.get(name, 0.0):
         return None
     update_status(f"Downloading {name}...", NAME)
+    # That handled window events, one of which may have downloaded it meanwhile.
+    if _is_downloaded(name):
+        return path
     if _download(name, MODEL_BASE_URL + name, path, MODEL_SIZES[name]):
         return path
     _RETRY_AT[name] = time.monotonic() + DOWNLOAD_RETRY_S
@@ -107,9 +117,12 @@ def _load_session(wanted: str) -> None:
         path = _obtain_model(wanted)
     if path is None:
         raise FileNotFoundError(f"Could not obtain {wanted}")
-    session = create_onnx_session(path)
-    if MATTING_SESSION is not None:
-        _warm_up(session)
+    if MATTING_SESSION is not None and MATTING_SESSION[0] == wanted:
+        return    # Loaded by a window event while the download was reported
+    with modules.globals.cuda_record_lock:
+        session = create_onnx_session(path)
+        if MATTING_SESSION is not None:
+            _warm_up(session)
     MATTING_SESSION = (wanted, session)
 
 
@@ -199,9 +212,10 @@ def _scaled_size(frame: Frame, max_side: int) -> tuple[int, int]:
     return max(1, round(height * scale)), max(1, round(width * scale))
 
 
-def _run_matting(infer: Any, model: str, session: Any, rgb: Any, thumb: np.ndarray, stateful: bool):
+def _run_matting(infer: Any, model: str, session: Any, rgb: Any, thumb: np.ndarray, stateful: bool,
+                 exporting: bool = False):
     """Return (foreground, alpha), carrying the recurrent state if asked to."""
-    global PREVIOUS_FRAME_RESULT
+    global PREVIOUS_FRAME_RESULT, _EXPORT_STATE
     if not stateful:
         state = _fresh_state()
         for _ in range(WARMUP_PASSES):
@@ -211,21 +225,26 @@ def _run_matting(infer: Any, model: str, session: Any, rgb: Any, thumb: np.ndarr
     # The state only makes sense for the same model, size and code path.
     key = (tuple(rgb.shape), model, infer)
     with STATE_LOCK:
-        previous = PREVIOUS_FRAME_RESULT
+        previous = _EXPORT_STATE if exporting else PREVIOUS_FRAME_RESULT
         reusable = (
             previous is not None
             and previous[3] == key
-            and time.monotonic() - previous[2] < MAX_STATE_AGE_S
+            # An export has no pauses, only slow frames.
+            and (exporting or time.monotonic() - previous[2] < MAX_STATE_AGE_S)
             and float(np.abs(previous[1] - thumb).mean()) < SCENE_CUT_THRESHOLD
         )
         state = previous[0] if reusable else _fresh_state()
         for _ in range(1 if reusable else WARMUP_PASSES):
             foreground, alpha, state = infer(session, rgb, state)
-        PREVIOUS_FRAME_RESULT = (state, thumb, time.monotonic(), key)
+        current = (state, thumb, time.monotonic(), key)
+        if exporting:
+            _EXPORT_STATE = current
+        else:
+            PREVIOUS_FRAME_RESULT = current
     return foreground, alpha
 
 
-def matte(frame: Frame, stateful: bool = True):
+def matte(frame: Frame, stateful: bool = True, exporting: bool = False):
     """Return (foreground without background spill, alpha in 0..1)."""
     model, session = get_matting_session()
     height, width = frame.shape[:2]
@@ -234,7 +253,8 @@ def matte(frame: Frame, stateful: bool = True):
     rgb = np.ascontiguousarray(
         small[:, :, ::-1].transpose(2, 0, 1)[None], dtype=np.float32) / 255.0
     thumb = cv2.resize(small, (32, 18), interpolation=cv2.INTER_AREA).astype(np.float32)
-    foreground, alpha = _run_matting(_infer, model, session, rgb, thumb, stateful)
+    with modules.globals.cuda_record_lock:
+        foreground, alpha = _run_matting(_infer, model, session, rgb, thumb, stateful, exporting)
 
     # Apply the model's colour correction as a residual, so upscaling it does
     # not cost any detail of the full-resolution frame.
@@ -366,33 +386,44 @@ def _open_video(path: str | None, current: LoopingVideo | None, cache_size: int 
 _LIVE_COPIES: dict[tuple, str] = {}
 # Not the system temp folder: other users may be able to write there.
 COPIES_DIR = os.path.join(ROOT_DIR, ".tmp", "backgrounds")
-_CONVERSION: subprocess.Popen | None = None
+_CONVERSIONS: set[subprocess.Popen] = set()    # Those running
+_QUITTING = False
+CONVERSION_LOCK = threading.Lock()
 
 
-def _stop_conversion() -> None:
-    if _CONVERSION is not None and _CONVERSION.poll() is None:
-        _CONVERSION.kill()
+def _stop_conversions() -> None:
+    global _QUITTING
+    with CONVERSION_LOCK:
+        _QUITTING = True    # Or a stopped one would try its next encoder
+        for process in _CONVERSIONS:
+            process.kill()
 
 
-atexit.register(_stop_conversion)
+atexit.register(_stop_conversions)
 
 
 def _make_smaller_copy(path: str, key: tuple, target: str) -> None:
-    global _CONVERSION
     part = f"{target}.{os.getpid()}.part.mp4"
     side = LIVE_VIDEO_SIDE
     try:
         update_status("Preparing a smaller copy of the background video...", NAME)
         os.makedirs(os.path.dirname(target), exist_ok=True)
         for encoder in (["h264_nvenc", "-cq", "21"], ["libx264", "-preset", "veryfast", "-crf", "20"]):
-            _CONVERSION = subprocess.Popen(
-                ["ffmpeg", "-y", "-v", "error", "-hwaccel", "auto", "-i", path, "-an",
-                 "-vf", f"scale={side}:{side}:force_original_aspect_ratio=decrease:force_divisible_by=2",
-                 "-pix_fmt", "yuv420p", "-c:v", *encoder, part],
-                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-            if _CONVERSION.wait() == 0:
+            with CONVERSION_LOCK:
+                if _QUITTING:
+                    return
+                process = subprocess.Popen(
+                    ["ffmpeg", "-y", "-v", "error", "-hwaccel", "auto", "-i", path, "-an",
+                     "-vf", f"scale={side}:{side}:force_original_aspect_ratio=decrease:force_divisible_by=2",
+                     "-pix_fmt", "yuv420p", "-c:v", *encoder, part],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                _CONVERSIONS.add(process)
+            converted = process.wait() == 0
+            with CONVERSION_LOCK:
+                _CONVERSIONS.discard(process)
+            if converted:
                 os.replace(part, target)
                 _LIVE_COPIES[key] = target
                 update_status("Background video ready.", NAME)
@@ -433,15 +464,16 @@ def live_video_path() -> str | None:
     return _LIVE_COPIES[key]
 
 
-def _start_export() -> None:
-    """Restart the background video, so every export begins at its first frame."""
-    global _EXPORT_VIDEO, _EXPORT_FPS, _EXPORT_FRAME
+def start_export() -> None:
+    """Called before each export, so that it begins at the background video's first frame."""
+    global _EXPORT_VIDEO, _EXPORT_FPS, _EXPORT_FRAME, _EXPORT_STATE
     with VIDEO_LOCK:
         if _EXPORT_VIDEO is not None:
             _EXPORT_VIDEO.close()
         _EXPORT_VIDEO = None
         _EXPORT_FRAME = 0
         _EXPORT_FPS = 30.0
+        _EXPORT_STATE = None
         # Same choice as core.start().
         if modules.globals.background_mode == "video" and modules.globals.keep_fps:
             _EXPORT_FPS = detect_fps(modules.globals.target_path)
@@ -524,19 +556,21 @@ def _composite(frame: Frame, mode: str, stateful: bool, export_frame: int | None
     model, session = get_matting_session()
     if not _GPU_FAILED and gpu.is_supported(session):
         try:
-            return gpu.composite(
-                frame,
-                _scaled_size(frame, MAX_MATTING_SIDE),
-                lambda rgb, thumb: _run_matting(_infer_gpu, model, session, rgb, thumb, stateful),
-                background,
-                lambda small, alpha: _blur_small(small, alpha, strength),
-                _scaled_size(frame, BLUR_SIDE),
-            )
+            with modules.globals.cuda_record_lock:
+                return gpu.composite(
+                    frame,
+                    _scaled_size(frame, MAX_MATTING_SIDE),
+                    lambda rgb, thumb: _run_matting(
+                        _infer_gpu, model, session, rgb, thumb, stateful, export_frame is not None),
+                    background,
+                    lambda small, alpha: _blur_small(small, alpha, strength),
+                    _scaled_size(frame, BLUR_SIDE),
+                )
         except Exception as error:
             _GPU_FAILED = True
             _report_once(f"GPU compositing failed, using the CPU: {error}")
 
-    foreground, alpha = matte(frame, stateful)
+    foreground, alpha = matte(frame, stateful, export_frame is not None)
     if background is None:
         background = _blurred_background(frame, alpha, strength)
     elif isinstance(background, tuple):
@@ -552,9 +586,7 @@ def process_frame(source_face: Face | None, temp_frame: Frame, target_face: Any 
     if target_face is _NOT_GIVEN:
         return replace_background(temp_frame)
     # Only the in-memory video export passes target_face, one frame after the
-    # other, after resetting PREVIOUS_FRAME_RESULT.
-    if PREVIOUS_FRAME_RESULT is None:
-        _start_export()
+    # other, after calling start_export.
     number = _EXPORT_FRAME
     _EXPORT_FRAME += 1
     return replace_background(temp_frame, export_frame=number)
@@ -570,29 +602,43 @@ def _frame_number(path: str) -> int:
     return max(0, int(stem) - 1) if stem.isdigit() else 0
 
 
+def _replace_in_file(path: str, output_path: str, export_frame: int) -> None:
+    """Raises rather than leave a file that shows the real background unnoticed."""
+    frame = imread_unicode(path)
+    if frame is None:
+        raise RuntimeError("Could not read the picture whose background must be replaced")
+    if not imwrite_unicode(output_path, replace_background(
+            frame, stateful=False, export_frame=export_frame)):
+        raise RuntimeError("Could not save the result: choose a .png or .jpg name, or another folder")
+
+
 def process_frames(source_path: str | None, temp_frame_paths: List[str], progress: Any = None) -> None:
     for path in temp_frame_paths:
-        frame = imread_unicode(path)
-        if frame is not None:
-            # Frames arrive out of order from several threads: no shared state.
-            imwrite_unicode(path, replace_background(
-                frame, stateful=False, export_frame=_frame_number(path)))
+        # Frames arrive out of order from several threads: no shared state.
+        _replace_in_file(path, path, _frame_number(path))
         if progress:
             progress.update(1)
 
 
 def process_image(source_path: str | None, target_path: str, output_path: str) -> None:
-    frame = imread_unicode(target_path)
-    if frame is None:
-        update_status(f"Failed to read target image {target_path}", NAME)
-        return
-    _start_export()
-    imwrite_unicode(output_path, replace_background(frame, stateful=False, export_frame=0))
+    start_export()
+    _replace_in_file(target_path, output_path, 0)
 
 
 def process_video(source_path: str | None, temp_frame_paths: List[str]) -> None:
-    _start_export()
+    start_export()
     # The background video is read forward only, and past 9999 frames the
     # alphabetical order is no longer the frame order.
     paths = sorted(temp_frame_paths, key=_frame_number)
-    modules.processors.frame.core.process_video(source_path, paths, process_frames)
+    failures = []
+
+    def process(source: str | None, batch: List[str], progress: Any = None) -> None:
+        try:
+            process_frames(source, batch, progress)
+        except Exception as error:
+            failures.append(error)
+            raise
+
+    modules.processors.frame.core.process_video(source_path, paths, process)
+    if failures:
+        raise failures[0]    # The video would show the real background

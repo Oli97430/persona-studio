@@ -96,7 +96,9 @@ def build_prompt(choices: dict, age: int, rng: random.Random,
     def words(name: str) -> str:
         return CRITERIA[name].get(choices.get(name), "")
 
-    who = words("Sex") or rng.choice(("woman", "man"))
+    beard = choices.get("Beard")
+    bearded = beard not in (None, "No beard")
+    who = words("Sex") or ("man" if bearded else rng.choice(("woman", "man")))
     # Without this word the model lightens the darkest skin whatever the description.
     origin = words("Origin") or ("Black" if choices.get("Skin") == "Dark" else "")
     country = country or pick_countries(choices, 1, rng)[0]
@@ -108,7 +110,6 @@ def build_prompt(choices: dict, age: int, rng: random.Random,
         avoid.append("young")
     if age < 60:
         avoid.append("elderly, deep wrinkles")
-    beard = choices.get("Beard")
     if who == "woman" or beard == "No beard":
         # First, where the model listens most.
         avoid.insert(0, "beard, goatee, chin beard, mustache, stubble, facial hair")

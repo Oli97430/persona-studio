@@ -19,6 +19,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import webbrowser
 from concurrent.futures import ThreadPoolExecutor
 from typing import Callable, List, Optional, Tuple
@@ -1107,11 +1108,15 @@ class MainWindow(QMainWindow):
         path = modules.globals.source_path
         if not path or not modules.globals.fp_ui.get("face_swapper", True):
             return
+        from modules.processors.frame.face_swapper import THREAD_LOCK as swap_model_lock
 
         def check() -> None:
             try:
                 frame = imread_unicode(path)
-                missing = frame is not None and get_photo_face(frame) is None
+                # Never while the swap model loads: it could not record its CUDA
+                # graph, and the live would stay slower until the next start.
+                with swap_model_lock:
+                    missing = frame is not None and get_photo_face(frame) is None
             except Exception as error:
                 print(f"Could not check the source photo: {error}")
                 return
@@ -1476,6 +1481,7 @@ class PreviewWindow(QWidget):
         # Coalesce slider drags so file inference only runs after a pause.
         self.refresh_timer = QTimer(self, interval=150, singleShot=True)
         self.refresh_timer.timeout.connect(self._refresh_visible_frame)
+        self._refreshing = False
 
     def _refresh_visible_frame(self) -> None:
         if self.isVisible():
@@ -1491,6 +1497,18 @@ class PreviewWindow(QWidget):
             self._slider.show()
 
     def refresh_frame(self, frame_number: int = 0) -> None:
+        if self._refreshing:
+            # Called by an event handled during a status update: a model may be
+            # half loaded. Show the latest position once this frame is done.
+            self.refresh_timer.start()
+            return
+        self._refreshing = True
+        try:
+            self._render_frame(frame_number)
+        finally:
+            self._refreshing = False
+
+    def _render_frame(self, frame_number: int) -> None:
         self.refresh_timer.stop()
         swap = _swap_enabled()
         if not modules.globals.target_path or (swap and not modules.globals.source_path):
@@ -1585,6 +1603,7 @@ class _ProcessingWorker(QThread):
         self._frame_count = 0
         self._shown_fps = 0.0
         self._virtual_camera = VirtualCamera(camera_fps, camera_name, update_status)
+        self._async_swapper = None
 
     def _finish(self, temp_frame, processors, active, faces, source_image) -> None:
         """Run the processors that follow the swap, then output the frame."""
@@ -1646,13 +1665,25 @@ class _ProcessingWorker(QThread):
                 pass
 
     def run(self) -> None:
+        finisher = ThreadPoolExecutor(max_workers=1, thread_name_prefix="live-finish")
+        try:
+            self._process_frames(finisher)
+        except Exception as error:
+            traceback.print_exc()
+            self._stop.set()    # The window closes, rather than stay frozen
+            update_status(_("The live stopped: ") + str(error))
+        finally:
+            finisher.shutdown(wait=True)
+            self._virtual_camera.close()
+            if self._async_swapper is not None:
+                self._async_swapper.close()
+
+    def _process_frames(self, finisher: ThreadPoolExecutor) -> None:
         frame_processors = get_frame_processors_modules(modules.globals.frame_processors)
-        async_swapper = None
         face_lost_at = None
         source_image = None
         last_source_path = None
         reported_source_error = None
-        finisher = ThreadPoolExecutor(max_workers=1, thread_name_prefix="live-finish")
         finishing = None
         det_count = 0
         cached_target_face = None
@@ -1683,8 +1714,8 @@ class _ProcessingWorker(QThread):
                     source_image = None
                     last_source_path = None
                     reported_source_error = None
-                    if async_swapper is not None:
-                        async_swapper.clear()
+                    if self._async_swapper is not None:
+                        self._async_swapper.clear()
                 elif source_path != last_source_path:
                     source_frame = imread_unicode(source_path)
                     if source_frame is None:
@@ -1744,9 +1775,9 @@ class _ProcessingWorker(QThread):
                             temp_frame = result
                         elif cached_target_face is not None:
                             if modules.globals.live_async_swap:
-                                if async_swapper is None:
-                                    async_swapper = fp.AsyncLiveSwapper()
-                                temp_frame = async_swapper.swap(
+                                if self._async_swapper is None:
+                                    self._async_swapper = fp.AsyncLiveSwapper()
+                                temp_frame = self._async_swapper.swap(
                                     source_image, cached_target_face, temp_frame
                                 )
                             else:
@@ -1768,14 +1799,14 @@ class _ProcessingWorker(QThread):
                     face_lost_at = None
                 elif face_lost_at is None:
                     face_lost_at = time.monotonic()
-                if async_swapper is not None and (
+                if self._async_swapper is not None and (
                     not modules.globals.live_async_swap
                     or (
                         face_lost_at is not None
                         and time.monotonic() - face_lost_at > ASYNC_SWAP_FACE_LOSS_GRACE_S
                     )
                 ):
-                    async_swapper.clear()
+                    self._async_swapper.clear()
             else:
                 modules.globals.target_path = None
                 # Single-face state goes stale while map-faces runs: resume
@@ -1784,8 +1815,8 @@ class _ProcessingWorker(QThread):
                 cached_many_faces = None
                 cached_faces = None
                 remaining = []
-                if async_swapper is not None:
-                    async_swapper.clear()
+                if self._async_swapper is not None:
+                    self._async_swapper.clear()
                 for fp in active:
                     if fp.NAME == "DLC.FACE-ENHANCER":
                         if modules.globals.fp_ui["face_enhancer"]:
@@ -1807,11 +1838,6 @@ class _ProcessingWorker(QThread):
                 finishing = finisher.submit(self._finish, *stage)
             else:
                 self._finish(*stage)
-
-        finisher.shutdown(wait=True)
-        self._virtual_camera.close()
-        if async_swapper is not None:
-            async_swapper.close()
 
 
 class WebcamPreviewWindow(QWidget):
@@ -2179,6 +2205,7 @@ class FaceGalleryDialog(QDialog):
         path = item.data(self._PATH)
         old_name = face_gallery.face_name(path)
         new_path = path
+        in_use = face_gallery.is_in_use(path)
         if item.text() != (old_name or _("Unnamed")):
             try:
                 new_path = face_gallery.rename_face(path, item.text())
@@ -2186,7 +2213,7 @@ class FaceGalleryDialog(QDialog):
             except (OSError, ValueError) as error:
                 print(f"Could not rename the face: {error}")
                 self._status.setText(_("This name cannot be used."))
-        if modules.globals.source_path == path:
+        if in_use and new_path != path:
             modules.globals.source_path = new_path
         self._list.blockSignals(True)
         item.setData(self._PATH, new_path)
@@ -2196,7 +2223,7 @@ class FaceGalleryDialog(QDialog):
     def _delete(self) -> None:
         item = self._list.currentItem()
         path = item.data(self._PATH)
-        if path == modules.globals.source_path:
+        if face_gallery.is_in_use(path):
             self._status.setText(_("This face is in use: choose another one before deleting it."))
             return
         answer = QMessageBox.question(

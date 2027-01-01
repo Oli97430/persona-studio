@@ -164,9 +164,7 @@ def process_video_in_memory(source_path: str, target_path: str, fps: float) -> b
 
     # --- Collect frame processors & reset per-video state ---
     frame_processors = get_frame_processors_modules(modules.globals.frame_processors)
-    for fp in frame_processors:
-        if hasattr(fp, 'PREVIOUS_FRAME_RESULT'):
-            fp.PREVIOUS_FRAME_RESULT = None
+    _reset_video_state(frame_processors)
 
     # --- Video metadata ---
     try:
@@ -250,9 +248,7 @@ def process_video_in_memory(source_path: str, target_path: str, fps: float) -> b
     for attempt, (enc, enc_opts) in enumerate(encoders_to_try):
         # Reset interpolation state on retry
         if attempt > 0:
-            for fp in frame_processors:
-                if hasattr(fp, 'PREVIOUS_FRAME_RESULT'):
-                    fp.PREVIOUS_FRAME_RESULT = None
+            _reset_video_state(frame_processors)
 
         success = _run_pipe_pipeline(
             target_path, temp_output_path, fps,
@@ -268,6 +264,15 @@ def process_video_in_memory(source_path: str, target_path: str, fps: float) -> b
                   f"retrying with software encoder...")
 
     return False
+
+
+def _reset_video_state(frame_processors: List[Any]) -> None:
+    """Forget what the processors kept from another video, or a failed attempt."""
+    for fp in frame_processors:
+        if hasattr(fp, 'PREVIOUS_FRAME_RESULT'):
+            fp.PREVIOUS_FRAME_RESULT = None
+        if hasattr(fp, 'start_export'):
+            fp.start_export()
 
 
 def _run_pipe_pipeline(

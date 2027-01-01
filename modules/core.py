@@ -214,6 +214,16 @@ def update_status(message: str, scope: str = 'DLC.CORE') -> None:
     if not modules.globals.headless:
         ui.update_status(message)
 
+def remove_output_copy() -> None:
+    """Delete the output of a failed export, never the target itself."""
+    target, output = modules.globals.target_path, modules.globals.output_path
+    try:
+        if not os.path.samefile(target, output):
+            os.remove(output)
+    except OSError as error:
+        print(f"Could not remove {output}: {error}")
+
+
 def start() -> None:
     """Start processing with performance monitoring."""
     import time
@@ -233,10 +243,16 @@ def start() -> None:
             shutil.copy2(modules.globals.target_path, modules.globals.output_path)
         except Exception as e:
             print("Error copying file:", str(e))
-        for frame_processor in get_frame_processors_modules(modules.globals.frame_processors):
-            update_status('Progressing...', frame_processor.NAME)
-            frame_processor.process_image(modules.globals.source_path, modules.globals.output_path, modules.globals.output_path)
-            release_resources()
+        try:
+            for frame_processor in get_frame_processors_modules(modules.globals.frame_processors):
+                update_status('Progressing...', frame_processor.NAME)
+                frame_processor.process_image(modules.globals.source_path, modules.globals.output_path, modules.globals.output_path)
+                release_resources()
+        except Exception as error:
+            # The output is still the original picture, real background included.
+            remove_output_copy()
+            update_status(str(error) or 'Processing to image failed!')
+            return
         if is_image(modules.globals.target_path):
             elapsed = time.time() - start_time
             update_status(f'Processing to image succeed! (Time: {elapsed:.2f}s)')
@@ -292,10 +308,15 @@ def start() -> None:
         update_status(f'Processing {total_frames} frames with {modules.globals.execution_threads} threads...')
 
         processing_start = time.time()
-        for frame_processor in get_frame_processors_modules(modules.globals.frame_processors):
-            update_status('Progressing...', frame_processor.NAME)
-            frame_processor.process_video(modules.globals.source_path, temp_frame_paths)
-            release_resources()
+        try:
+            for frame_processor in get_frame_processors_modules(modules.globals.frame_processors):
+                update_status('Progressing...', frame_processor.NAME)
+                frame_processor.process_video(modules.globals.source_path, temp_frame_paths)
+                release_resources()
+        except Exception as error:
+            clean_temp(modules.globals.target_path)
+            update_status(str(error) or 'Processing to video failed!')
+            return
         processing_time = time.time() - processing_start
         fps_processing = total_frames / processing_time if processing_time > 0 else 0
         update_status(f'Frame processing completed in {processing_time:.2f}s ({fps_processing:.2f} fps)')

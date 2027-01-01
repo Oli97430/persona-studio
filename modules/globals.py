@@ -106,3 +106,7 @@ capture_resolution: tuple = (640, 480)
 
 import threading
 dml_lock = threading.Lock()
+
+# Held while the swap model records its CUDA graph, which fails if matting runs
+# meanwhile. Never report a status while holding it: that handles window events.
+cuda_record_lock = threading.RLock()
