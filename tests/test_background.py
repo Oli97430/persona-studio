@@ -3,7 +3,8 @@ import json
 import os
 import tempfile
 import unittest
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -196,6 +197,54 @@ class BackgroundTest(unittest.TestCase):
             with patch.object(background, "imwrite_unicode", return_value=False):
                 _output, status = self._export_picture(folder, "room.png")
             self.assertIn("Could not save", status)
+
+    def _start_export(self, folder, processors, target_name="room.png", **patches):
+        import modules.core as app
+        target = os.path.join(folder, target_name)
+        cv2.imwrite(os.path.join(folder, "room.png"), self.frame)
+        output = os.path.join(folder, "out" + os.path.splitext(target_name)[1])
+        settings.background_mode = "color"
+        with patch.object(app, "get_frame_processors_modules", return_value=processors), \
+                patch.object(app, "update_status") as status, \
+                patch.multiple(app, **patches), \
+                patch.multiple(settings, target_path=target, output_path=output, source_path=None,
+                               nsfw_filter=False, map_faces=False, keep_fps=False,
+                               execution_providers=["CPUExecutionProvider"]):
+            app.start()
+        return output, status.call_args.args[0]
+
+    def test_nothing_is_exported_when_the_background_module_is_missing(self):
+        pipe = MagicMock(return_value=True)
+        with tempfile.TemporaryDirectory() as folder:
+            for name in ("room.png", "room.mp4"):
+                output, status = self._start_export(folder, [], name, process_video_in_memory=pipe)
+                self.assertFalse(os.path.exists(output), name)
+                self.assertIn("nothing was exported", status)
+        pipe.assert_not_called()
+
+    def test_setting_changed_during_an_export_does_not_skip_the_background(self):
+        shared = []
+        # Like an enhancer switched off while it runs: it leaves the shared list.
+        enhancer = SimpleNamespace(NAME="DLC.FACE-ENHANCER", pre_start=lambda: True,
+                                   process_image=lambda *_: shared.pop(0))
+        shared[:] = [enhancer, background]
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.object(background, "process_image", wraps=background.process_image) as replaced:
+            output, _status = self._start_export(folder, shared, release_resources=MagicMock())
+            replaced.assert_called_once()
+            self.assertTrue(os.path.exists(output))
+
+    def test_video_export_receives_its_own_list(self):
+        shared = [background]
+        pipe = MagicMock(return_value=True)
+        nothing = MagicMock()
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.object(background, "pre_start", return_value=True):
+            self._start_export(folder, shared, "room.mp4", process_video_in_memory=pipe,
+                               create_temp=nothing, clean_temp=nothing, move_temp=nothing,
+                               restore_audio=nothing)
+        self.assertEqual(pipe.call_args.args[3], [background])
+        self.assertIsNot(pipe.call_args.args[3], shared)
 
     def test_failed_frame_stops_the_video_export(self):
         settings.background_mode = "color"

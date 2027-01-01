@@ -230,7 +230,15 @@ def start() -> None:
     
     start_time = time.time()
     
-    for frame_processor in get_frame_processors_modules(modules.globals.frame_processors):
+    # One copy for the whole export: a setting changed meanwhile edits the shared
+    # list, and could make a loop below skip the background.
+    frame_processors = list(get_frame_processors_modules(modules.globals.frame_processors))
+    if modules.globals.background_mode != 'none' and not any(
+        frame_processor.NAME == 'DLC.BACKGROUND' for frame_processor in frame_processors
+    ):
+        update_status('The background could not be replaced: nothing was exported.')
+        return
+    for frame_processor in frame_processors:
         if not frame_processor.pre_start():
             return
     update_status('Processing...')
@@ -244,7 +252,7 @@ def start() -> None:
         except Exception as e:
             print("Error copying file:", str(e))
         try:
-            for frame_processor in get_frame_processors_modules(modules.globals.frame_processors):
+            for frame_processor in frame_processors:
                 update_status('Progressing...', frame_processor.NAME)
                 frame_processor.process_image(modules.globals.source_path, modules.globals.output_path, modules.globals.output_path)
                 release_resources()
@@ -285,6 +293,7 @@ def start() -> None:
             modules.globals.source_path,
             modules.globals.target_path,
             fps,
+            frame_processors,
         )
         processing_time = time.time() - processing_start
         release_resources()
@@ -309,7 +318,7 @@ def start() -> None:
 
         processing_start = time.time()
         try:
-            for frame_processor in get_frame_processors_modules(modules.globals.frame_processors):
+            for frame_processor in frame_processors:
                 update_status('Progressing...', frame_processor.NAME)
                 frame_processor.process_video(modules.globals.source_path, temp_frame_paths)
                 release_resources()

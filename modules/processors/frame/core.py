@@ -130,11 +130,12 @@ def process_video(source_path: str, frame_paths: list[str], process_frames: Call
         multi_process_frame(source_path, frame_paths, process_frames, progress)
 
 
-def process_video_in_memory(source_path: str, target_path: str, fps: float) -> bool:
+def process_video_in_memory(source_path: str, target_path: str, fps: float,
+                            frame_processors: List[ModuleType]) -> bool:
     """Process video frames in-memory using FFmpeg pipes, eliminating disk I/O.
 
     Reads raw frames from the source video via an FFmpeg decoder pipe, runs each
-    frame through all active frame processors sequentially, and writes the
+    frame through ``frame_processors`` sequentially, and writes the
     result directly to an FFmpeg encoder pipe.  This avoids extracting frames to
     PNG on disk, which is the biggest I/O bottleneck in the disk-based pipeline.
 
@@ -163,7 +164,6 @@ def process_video_in_memory(source_path: str, target_path: str, fps: float) -> b
                   "Face swapping will be skipped.")
 
     # --- Collect frame processors & reset per-video state ---
-    frame_processors = get_frame_processors_modules(modules.globals.frame_processors)
     _reset_video_state(frame_processors)
 
     # --- Video metadata ---

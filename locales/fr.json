@@ -229,5 +229,6 @@
     "Face": "Visage",
     "Export": "Export",
     "Start live": "Lancer le direct",
-    "Starting the live...": "Démarrage du direct..."
+    "Starting the live...": "Démarrage du direct...",
+    "The background could not be replaced: nothing was exported.": "L'arrière-plan n'a pas pu être remplacé : rien n'a été exporté."
 }
