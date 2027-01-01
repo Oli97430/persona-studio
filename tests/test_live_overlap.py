@@ -48,7 +48,7 @@ class LiveOverlapTest(unittest.TestCase):
         processors = [
             SimpleNamespace(NAME="DLC.FACE-SWAPPER", swap_face=swap,
                             apply_post_processing=lambda frame, _boxes: frame,
-                            can_overlap_other_models=lambda: ready),
+                            take_swap_count=lambda: 1, can_overlap_other_models=lambda: ready),
             SimpleNamespace(NAME="DLC.FACE-ENHANCER-GPEN256", process_frame=enhance),
         ]
         face = SimpleNamespace(bbox=np.zeros(4))

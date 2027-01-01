@@ -230,5 +230,15 @@
     "Export": "Export",
     "Start live": "Lancer le direct",
     "Starting the live...": "Démarrage du direct...",
-    "The background could not be replaced: nothing was exported.": "L'arrière-plan n'a pas pu être remplacé : rien n'a été exporté."
+    "The background could not be replaced: nothing was exported.": "L'arrière-plan n'a pas pu être remplacé : rien n'a été exporté.",
+    "Paused": "En pause",
+    "Pause": "Pause",
+    "Resume": "Reprendre",
+    "Keep sending the last picture, without ending the call (Ctrl+Alt+P, even in another application). Your microphone stays on.": "Continuer d'envoyer la dernière image, sans couper l'appel (Ctrl+Alt+P, même dans une autre application). Ton micro reste ouvert.",
+    "Blur if the face is lost": "Flouter si le visage est perdu",
+    "Blur the whole Live picture while your face is not replaced: head turned, hand in front of it, source photo without a face... Only when Swap faces is on.": "Floute toute l'image du direct tant que ton visage n'est pas remplacé : tête tournée, main devant, photo source sans visage... Seulement quand « Échanger les visages » est activé.",
+    "Standard (128 px)": "Standard (128 px)",
+    "Precise (256 px)": "Précis (256 px)",
+    "Precise gives a sharper face with cleaner edges. Standard looks a little more like the source photo. Cannot be changed during a live or an export.": "Précis donne un visage plus net, avec des bords plus propres. Standard ressemble un peu plus à la photo source. Ne peut pas être changé pendant un direct ou un export.",
+    "Put {file} in the models folder first. It can be found at {page}": "Place d'abord {file} dans le dossier models. Il se trouve sur {page}"
 }

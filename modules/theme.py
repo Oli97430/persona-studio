@@ -42,6 +42,7 @@ _ICONS = {
     "camera": '<rect x="2.500" y="6" width="13" height="12" rx="3"/><path d="M15.500 11l6-3.500v9l-6-3.500"/>',
     "play": '<path d="M7 4.500v15l12-7.500z" fill="currentColor"/>',
     "stop": '<rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor"/>',
+    "pause": '<path d="M8.500 5.500v13M15.500 5.500v13" stroke-width="3.600"/>',
     "eye": '<path d="M2 12s3.600-7 10-7 10 7 10 7-3.600 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>',
 }
 
@@ -174,6 +175,7 @@ QLabel#badge {{
     background: {RAISED}; color: {MUTED};
     border-radius: 12px; padding: 4px 12px; font-weight: 600;
 }}
+QLabel#badge[live="paused"] {{ background: #f2b84b; color: #1f1503; }}
 QLabel#badge[live="true"] {{ background: {LIVE}; color: #1c0506; }}
 QFrame#card, QGroupBox {{
     background: {PANEL};

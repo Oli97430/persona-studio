@@ -191,6 +191,7 @@ class SourceReloadTest(unittest.TestCase):
 
                 class _Swapper:
                     NAME = "DLC.FACE-SWAPPER"
+                    take_swap_count = staticmethod(lambda: 1)
                     AsyncLiveSwapper = _Async
                     swap_face = staticmethod(record_swap)
 
@@ -374,6 +375,7 @@ class AsyncSwapWorkerTest(unittest.TestCase):
 
         class _Swapper:
             NAME = "DLC.FACE-SWAPPER"
+            take_swap_count = staticmethod(lambda: 1)
             AsyncLiveSwapper = _Async
 
             @staticmethod
@@ -453,6 +455,7 @@ class AsyncSwapWorkerTest(unittest.TestCase):
 
         class _Swapper:
             NAME = "DLC.FACE-SWAPPER"
+            take_swap_count = staticmethod(lambda: 1)
             AsyncLiveSwapper = _Async
 
             @staticmethod

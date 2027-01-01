@@ -23,6 +23,7 @@ from modules.gpu_processing import gpu_gaussian_blur, gpu_sharpen, gpu_add_weigh
 from modules.platform_info import OPENVINO_PROVIDER_CONFIG
 import os
 from collections import deque
+from functools import lru_cache
 import time
 
 FACE_SWAPPER = None
@@ -47,6 +48,13 @@ _poisson_cached_mask: Optional[np.ndarray] = None
 _poisson_cached_key: Optional[tuple] = None
 
 
+def _feather(size: int) -> Tuple[Tuple[int, int], float]:
+    """Blur kernel and sigma of the face edge: the same width on the face
+    whatever the model resolution (31 px and 12 at 128x128)."""
+    side = (size * 31 // 128) | 1
+    return (side, side), 12 * size / 128
+
+
 def _create_elliptical_mask(size: Tuple[int, int]) -> np.ndarray:
     """Fixed, heavily-blurred elliptical mask in aligned-face space.
 
@@ -61,10 +69,11 @@ def _create_elliptical_mask(size: Tuple[int, int]) -> np.ndarray:
     axes = (int(w * 0.44), int(h * 0.44))
     mask = np.zeros((h, w), dtype=np.float32)
     cv2.ellipse(mask, center, axes, 0, 0, 360, 1, -1)
+    kernel, sigma = _feather(h)
     if h * w < 65536:
-        mask = cv2.GaussianBlur(mask, (31, 31), 12)
+        mask = cv2.GaussianBlur(mask, kernel, sigma)
     else:
-        mask = gpu_gaussian_blur(mask, (31, 31), 12)
+        mask = gpu_gaussian_blur(mask, kernel, sigma)
     _ELLIPTICAL_MASK_CACHE[size] = mask
     return mask
 
@@ -263,6 +272,47 @@ models_dir = os.path.join(
     os.path.dirname(os.path.dirname(os.path.dirname(abs_dir))), "models"
 )
 
+PRECISE_MODEL = "hyperswap_1a_256.onnx"
+PRECISE_MODEL_PAGE = "https://huggingface.co/facefusion/models-3.3.0"
+
+
+class _PreciseSwapper:
+    """HyperSwap (256x256) behind the interface of insightface's INSwapper.
+
+    It takes the same alignment and the same face embedding, without the
+    projection (``emap``), and works on pixels in [-1, 1] instead of [0, 1].
+    """
+
+    precise = True
+    input_mean = input_std = 127.5
+    input_names = ["target", "source"]
+    output_names = ["output"]
+    input_size = (256, 256)
+
+    def __init__(self, model_path: str, providers: list) -> None:
+        import onnxruntime as ort
+        self.session = ort.InferenceSession(model_path, providers=providers)
+
+    def get(self, img: Frame, target_face: Face, source_face: Face, paste_back: bool = False):
+        aimg, M = face_align.norm_crop2(img, target_face.kps, self.input_size[0])
+        return _run_swap_model(self, self.session, source_face, aimg), M
+
+
+def precise_model_present() -> bool:
+    return os.path.isfile(os.path.join(models_dir, PRECISE_MODEL))
+
+
+def _precise_wanted() -> bool:
+    return modules.globals.precise_swap and precise_model_present()
+
+
+def _loaded_swapper() -> Any:
+    """The swap model if the selected one is loaded, else None."""
+    if FACE_SWAPPER is None or getattr(FACE_SWAPPER, "precise", False) != _precise_wanted():
+        return None
+    return FACE_SWAPPER
+
+
 def pre_check() -> bool:
     # Use models_dir instead of abs_dir to save to the correct location
     download_directory_path = models_dir
@@ -293,7 +343,7 @@ def pre_start() -> bool:
     # Check for either model variant
     fp16_path = os.path.join(models_dir, "inswapper_128_fp16.onnx")
     fp32_path = os.path.join(models_dir, "inswapper_128.onnx")
-    if not os.path.exists(fp16_path) and not os.path.exists(fp32_path):
+    if not (os.path.exists(fp16_path) or os.path.exists(fp32_path) or _precise_wanted()):
         update_status(f"Model not found in {models_dir}. Please download inswapper_128.onnx.", NAME)
         return False
 
@@ -309,14 +359,18 @@ def get_face_swapper() -> Any:
     global FACE_SWAPPER
 
     with THREAD_LOCK:
-        if FACE_SWAPPER is None:
+        if _loaded_swapper() is None:
+            precise = _precise_wanted()
+            FACE_SWAPPER = None  # Frees the other model first
             # Prefer FP16 on GPUs with Tensor Cores (Turing+) — half the
             # memory bandwidth, faster inference.  Fall back to FP32 for
             # older GPUs (e.g. GTX 16xx) where FP16 can produce NaN.
             fp32_path = os.path.join(models_dir, "inswapper_128.onnx")
             fp16_path = os.path.join(models_dir, "inswapper_128_fp16.onnx")
             use_fp16 = _HAS_TORCH_CUDA and os.path.exists(fp16_path)
-            if use_fp16:
+            if precise:
+                model_path = os.path.join(models_dir, PRECISE_MODEL)
+            elif use_fp16:
                 model_path = fp16_path
             elif os.path.exists(fp32_path):
                 model_path = fp32_path
@@ -330,7 +384,7 @@ def get_face_swapper() -> Any:
             # On Apple Silicon, rewrite Pad(reflect) → Slice+Concat so
             # CoreML can run the entire model in a single partition on
             # the Neural Engine instead of bouncing between CPU and ANE.
-            if IS_APPLE_SILICON:
+            if IS_APPLE_SILICON and not precise:
                 from modules.onnx_optimize import optimize_for_coreml
                 model_path = optimize_for_coreml(model_path)
 
@@ -358,10 +412,13 @@ def get_face_swapper() -> Any:
                         providers_config.append(OPENVINO_PROVIDER_CONFIG)
                     else:
                         providers_config.append(p)
-                FACE_SWAPPER = insightface.model_zoo.get_model(
-                    model_path,
-                    providers=providers_config,
-                )
+                if precise:
+                    FACE_SWAPPER = _PreciseSwapper(model_path, providers_config)
+                else:
+                    FACE_SWAPPER = insightface.model_zoo.get_model(
+                        model_path,
+                        providers=providers_config,
+                    )
                 # Set up CUDA graph session for faster inference
                 if _HAS_TORCH_CUDA and any(
                     p == "CUDAExecutionProvider" or
@@ -385,13 +442,7 @@ try:
 except ImportError:
     pass
 
-# Cache for paste-back
-_paste_cache = {
-    'soft_alpha': None,  # feathered alpha mask in aligned-face space
-    'alpha_size': 0,
-}
-
-
+@lru_cache(maxsize=2)
 def _get_soft_alpha(size: int) -> np.ndarray:
     """Feathered alpha template in aligned-face space, cached.
 
@@ -402,20 +453,18 @@ def _get_soft_alpha(size: int) -> np.ndarray:
     per-frame gives a visually equivalent feather at O(crop_area) cost —
     the feather radius scales naturally with the affine transform.
     """
-    if _paste_cache['alpha_size'] != size:
-        # Elliptical (not square) template — matches the gumroad edition's
-        # _create_elliptical_mask. A full/eroded square leaves the aligned
-        # crop's corners near-opaque, so the swapped square's straight edges
-        # show as a visible box on the face. An ellipse (axes 0.44*size) zeroes
-        # the corners and the heavy blur feathers smoothly into the original.
-        center = (size // 2, size // 2)
-        axes = (int(size * 0.44), int(size * 0.44))
-        mask = np.zeros((size, size), dtype=np.uint8)
-        cv2.ellipse(mask, center, axes, 0, 0, 360, 255, -1)
-        mask = cv2.GaussianBlur(mask, (31, 31), 12)
-        _paste_cache['soft_alpha'] = mask  # uint8 [0, 255] — blended via cv2 SIMD ops
-        _paste_cache['alpha_size'] = size
-    return _paste_cache['soft_alpha']
+    # Elliptical (not square) template — matches the gumroad edition's
+    # _create_elliptical_mask. A full/eroded square leaves the aligned
+    # crop's corners near-opaque, so the swapped square's straight edges
+    # show as a visible box on the face. An ellipse (axes 0.44*size) zeroes
+    # the corners and the heavy blur feathers smoothly into the original.
+    center = (size // 2, size // 2)
+    axes = (int(size * 0.44), int(size * 0.44))
+    mask = np.zeros((size, size), dtype=np.uint8)
+    cv2.ellipse(mask, center, axes, 0, 0, 360, 255, -1)
+    mask = cv2.GaussianBlur(mask, *_feather(size))
+    return mask  # uint8 [0, 255] — blended via cv2 SIMD ops
+
 
 # CUDA graph swap session cache
 _cuda_graph_session = {
@@ -424,6 +473,7 @@ _cuda_graph_session = {
     'ort_input': None,
     'ort_latent': None,
     'recorded': False,
+    'input_shape': None,
 }
 # ONNX Runtime records one CUDA graph per calling thread, and a recording fails
 # if another model runs meanwhile. A single long-lived thread therefore records
@@ -435,7 +485,7 @@ CUDA_RECORD_ATTEMPTS = 3
 
 def can_overlap_other_models() -> bool:
     """True once the swap model is loaded, so that nothing is left to record."""
-    return FACE_SWAPPER is not None and not THREAD_LOCK.locked()
+    return _loaded_swapper() is not None and not THREAD_LOCK.locked()
 
 
 class _CudaGraphSessionAdapter:
@@ -451,11 +501,10 @@ class _CudaGraphSessionAdapter:
         object.__setattr__(self, "_underlying", underlying)
 
     def run(self, output_names, input_dict, **kwargs):
-        if _cuda_graph_session['recorded']:
+        blob, latent = input_dict.values()
+        # The recorded graph may belong to the other model, of another size.
+        if _cuda_graph_session['recorded'] and blob.shape == _cuda_graph_session['input_shape']:
             try:
-                keys = list(input_dict.keys())
-                blob = input_dict[keys[0]]
-                latent = input_dict[keys[1]]
                 return [_cuda_graph_swap_inference(blob, latent)]
             except Exception:
                 pass
@@ -473,7 +522,7 @@ def _init_cuda_graph_session(model_path: str, swapper):
 
     CUDA graphs record the GPU kernel launch sequence once, then replay it
     with near-zero CPU overhead on subsequent runs.  Requires static input
-    shapes (inswapper is always 1x3x128x128 + 1x512).
+    shapes (1x3xNxN + 1x512, N being 128 or 256 depending on the model).
     """
     for attempt in range(1, CUDA_RECORD_ATTEMPTS + 1):
         try:
@@ -514,6 +563,7 @@ def _record_cuda_graph(model_path: str, swapper):
     _cuda_graph_session['io_binding'] = io
     _cuda_graph_session['ort_input'] = ort_input
     _cuda_graph_session['ort_latent'] = ort_latent
+    _cuda_graph_session['input_shape'] = inp_shape
     _cuda_graph_session['recorded'] = True
 
     # Wrap swapper.session in an adapter instead of rebinding
@@ -549,7 +599,7 @@ def _fast_paste_back(target_img: Frame, bgr_fake: np.ndarray, aimg: np.ndarray, 
     """
     h, w = target_img.shape[:2]
     face_h, face_w = aimg.shape[:2]
-    # inswapper's aligned-face space is square (128x128). _get_soft_alpha
+    # The model's aligned-face space is square. _get_soft_alpha
     # caches a single NxN template keyed by N, so fail loudly if that ever
     # stops being true rather than silently mis-warping the alpha mask.
     assert face_h == face_w, f"Expected square aligned face, got {face_h}x{face_w}"
@@ -644,6 +694,19 @@ def swap_face(source_face: Face, target_face: Face, temp_frame: Frame) -> Frame:
     return paste_swapped_face(temp_frame, bgr_fake, M, target_face)
 
 
+_SWAPS = threading.local()
+
+
+def take_swap_count() -> int:
+    """Faces really replaced by the calling thread since its previous call.
+
+    A swap that cannot be done returns the frame as it came, real face
+    included: only this count tells the two apart.
+    """
+    count, _SWAPS.count = getattr(_SWAPS, "count", 0), 0
+    return count
+
+
 def paste_swapped_face(temp_frame: Frame, bgr_fake: np.ndarray, M: np.ndarray, target_face: Face) -> Frame:
     """Paste the swap model's aligned output back onto ``temp_frame``.
 
@@ -684,6 +747,7 @@ def paste_swapped_face(temp_frame: Frame, bgr_fake: np.ndarray, M: np.ndarray, t
     except Exception as e:
         print(f"Error during face swap: {e}")
         return original_frame
+    _SWAPS.count = getattr(_SWAPS, "count", 0) + 1
 
     # --- Post-swap Processing (Masking, Opacity, etc.) ---
     # Now, work with the guaranteed uint8 'swapped_frame'
@@ -770,7 +834,7 @@ class AsyncLiveSwapper:
         """
         # The model thread loads the model; until it has, frames pass through
         # rather than this call waiting for it.
-        face_swapper = FACE_SWAPPER
+        face_swapper = _loaded_swapper()
         if face_swapper is None or source_face is None or target_face is None:
             return temp_frame
         if getattr(source_face, "normed_embedding", None) is None:
@@ -873,9 +937,24 @@ def _put_latest(jobs: queue.Queue, job: Any) -> None:
 
 
 def _swap_aligned_face(face_swapper: Any, source_face: Face, aimg: np.ndarray) -> np.ndarray:
-    """Run the swap model on an already aligned crop, as INSwapper.get() does.
+    """Run the swap model on an already aligned crop, from any thread."""
+    session = face_swapper.session
+    if isinstance(session, _CudaGraphSessionAdapter):
+        # Replaying the captured graph from this thread races the detector's
+        # CUDA work on the default stream and fails with "operation not
+        # permitted when stream is capturing" (ORT CUDA failure 900). The
+        # plain session is only a couple of ms slower.
+        session = session._underlying
+    if any("DmlExecutionProvider" in p for p in modules.globals.execution_providers):
+        with modules.globals.dml_lock:
+            return _run_swap_model(face_swapper, session, source_face, aimg)
+    return _run_swap_model(face_swapper, session, source_face, aimg)
 
-    Mirrors insightface 0.7.3's aligned-face path (blob, emap projection,
+
+def _run_swap_model(face_swapper: Any, session: Any, source_face: Face, aimg: np.ndarray) -> np.ndarray:
+    """Swapped aligned face (BGR) for an aligned crop.
+
+    Mirrors insightface 0.7.3's INSwapper.get() (blob, emap projection,
     session.run); keep this in step if the pinned insightface version changes.
     """
     blob = cv2.dnn.blobFromImage(
@@ -886,22 +965,14 @@ def _swap_aligned_face(face_swapper: Any, source_face: Face, aimg: np.ndarray) -
         swapRB=True,
     )
     latent = source_face.normed_embedding.reshape((1, -1))
-    latent = np.dot(latent, face_swapper.emap)
-    latent /= np.linalg.norm(latent)
+    if not getattr(face_swapper, "precise", False):
+        latent = np.dot(latent, face_swapper.emap)
+        latent /= np.linalg.norm(latent)
     inputs = {face_swapper.input_names[0]: blob, face_swapper.input_names[1]: latent}
-    session = face_swapper.session
-    if isinstance(session, _CudaGraphSessionAdapter):
-        # Replaying the captured graph from this thread races the detector's
-        # CUDA work on the default stream and fails with "operation not
-        # permitted when stream is capturing" (ORT CUDA failure 900). The
-        # plain session is only a couple of ms slower.
-        session = session._underlying
-    if any("DmlExecutionProvider" in p for p in modules.globals.execution_providers):
-        with modules.globals.dml_lock:
-            pred = session.run(face_swapper.output_names, inputs)[0]
-    else:
-        pred = session.run(face_swapper.output_names, inputs)[0]
-    bgr_fake = np.clip(255 * pred.transpose((0, 2, 3, 1))[0], 0, 255).astype(np.uint8)
+    pred = session.run(face_swapper.output_names, inputs)[0]
+    # Back to [0, 255]: the reverse of the blob's scaling.
+    pixels = pred.transpose((0, 2, 3, 1))[0] * face_swapper.input_std + face_swapper.input_mean
+    bgr_fake = np.clip(pixels, 0, 255).astype(np.uint8)
     return np.ascontiguousarray(bgr_fake[:, :, ::-1])
 
 

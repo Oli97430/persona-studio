@@ -60,6 +60,7 @@ class MainWindowTest(unittest.TestCase):
 
     def test_live_button_stops_a_running_live(self):
         live = QWidget()
+        live.is_paused = lambda: False
         self.window.stage.add_page(live)
         with patch.object(ui, "_WEBCAM_PREVIEW", live), \
              patch.object(ui, "_open_webcam_preview") as opened:

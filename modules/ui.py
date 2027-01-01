@@ -39,7 +39,17 @@ from PySide6.QtCore import (
     Qt,
     Signal,
 )
-from PySide6.QtGui import QColor, QIcon, QImage, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtGui import (
+    QColor,
+    QIcon,
+    QImage,
+    QKeySequence,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPixmap,
+    QShortcut,
+)
 from PySide6.QtWidgets import (
     QApplication,
     QColorDialog,
@@ -81,6 +91,7 @@ from modules.face_analyser import (
 )
 from modules import face_gallery, face_generator, theme
 from modules.gettext import LanguageManager
+from modules.hotkey import GlobalHotkey
 from modules.gpu_processing import gpu_cvt_color, gpu_flip, gpu_resize
 from modules.processors.frame.core import get_frame_processors_modules, needs_faces
 from modules.utilities import (
@@ -258,6 +269,8 @@ def save_switch_states():
         "fp_ui": modules.globals.fp_ui,
         "show_fps": modules.globals.show_fps,
         "virtual_camera": modules.globals.virtual_camera,
+        "precise_swap": modules.globals.precise_swap,
+        "face_loss_blur": modules.globals.face_loss_blur,
         "live_async_swap": modules.globals.live_async_swap,
         "mouth_mask": modules.globals.mouth_mask,
         "show_mouth_mask_box": modules.globals.show_mouth_mask_box,
@@ -297,6 +310,8 @@ def load_switch_states():
         modules.globals.fp_ui = state.get("fp_ui", {"face_enhancer": False})
         modules.globals.show_fps = state.get("show_fps", False)
         modules.globals.virtual_camera = state.get("virtual_camera") is True
+        modules.globals.precise_swap = state.get("precise_swap") is True
+        modules.globals.face_loss_blur = state.get("face_loss_blur") is not False
         modules.globals.live_async_swap = state.get("live_async_swap", False)
         # Mouth mask always starts disabled (slider at 0) on launch,
         # regardless of the persisted value — enable it explicitly each session.
@@ -612,6 +627,11 @@ class MainWindow(QMainWindow):
         columns.addLayout(middle, 1)
         columns.addWidget(self._build_settings())
 
+        # In our window when another application already uses the combination.
+        self._pause_hotkey = GlobalHotkey("P", self._on_pause)
+        QShortcut(QKeySequence("Ctrl+Alt+P"), self, activated=self._on_pause)
+        self._show_live_state()
+
         self.statusBar().showMessage(_("Ready"))
         footer = QLabel(_("Based on Deep-Live-Cam"))
         footer.setObjectName("linkLabel")
@@ -677,17 +697,28 @@ class MainWindow(QMainWindow):
     def _show_live_state(self) -> None:
         """Match the badge and the buttons to what the stage shows."""
         live = _WEBCAM_PREVIEW is not None and not _WEBCAM_PREVIEW.isHidden()
-        self.badge.setText(_("On air") if live else _("Offline"))
+        paused = live and _WEBCAM_PREVIEW.is_paused()
+        self.badge.setText(_("Paused") if paused else _("On air") if live else _("Offline"))
+        self.btn_pause.setText(_("Resume") if paused else _("Pause"))
+        self.btn_pause.setIcon(theme.icon("play" if paused else "pause"))
+        self.btn_pause.setVisible(live)
+        self.btn_refresh.setVisible(not live)
+        if not live:
+            self._pause_hotkey.turn_off()
+        elif not self._pause_hotkey.turn_on():
+            print("Ctrl+Alt+P only works while the Persona Studio window is active.")
         self.btn_live.setText(_("Stop") if live else _("Start live"))
         self.btn_live.setIcon(theme.icon("stop" if live else "play", theme.ACCENT_TEXT))
         for widget in (self.badge, self.btn_live):
-            widget.setProperty("live", live)
+            widget.setProperty("live", "paused" if paused and widget is self.badge else live)
             widget.style().unpolish(widget)
             widget.style().polish(widget)
         for widget in (self.cb_camera, self.btn_refresh, self.cb_resolution):
             widget.setEnabled(not live)
         if not live:
             self.cb_camera.setEnabled(bool(self._camera_indices))
+        # Loading the other model would freeze the picture sent to the call.
+        self.cb_swap_model.setEnabled(not live and not self._exporting)
         # A single page fits on the stage, and the live must stay visible.
         self.btn_preview.setEnabled(not live)
         self.btn_preview.setText(
@@ -801,6 +832,25 @@ class MainWindow(QMainWindow):
     def _build_swapper_card(self) -> _Card:
         card = _Card(_("Face Swapper"))
         layout = card.body
+
+        row = QHBoxLayout()
+        label = QLabel(_("Model"))
+        label.setMinimumWidth(100)
+        row.addWidget(label)
+        self.cb_swap_model = _ComboBox()
+        label.setBuddy(self.cb_swap_model)
+        self.cb_swap_model.addItem(_("Standard (128 px)"), False)
+        self.cb_swap_model.addItem(_("Precise (256 px)"), True)
+        from modules.processors.frame.face_swapper import precise_model_present
+        self.cb_swap_model.setCurrentIndex(
+            int(modules.globals.precise_swap and precise_model_present()))
+        self.cb_swap_model.setToolTip(_(
+            "Precise gives a sharper face with cleaner edges. Standard looks a little more "
+            "like the source photo. Cannot be changed during a live or an export."
+        ))
+        self.cb_swap_model.currentIndexChanged.connect(self._on_swap_model_change)
+        row.addWidget(self.cb_swap_model, 1)
+        layout.addLayout(row)
 
         self.sw_map_faces = theme.Switch(
             _("Map faces"), modules.globals.map_faces,
@@ -995,6 +1045,11 @@ class MainWindow(QMainWindow):
         self.btn_live.setIcon(theme.icon("play", theme.ACCENT_TEXT))
         self.btn_live.setMinimumWidth(150)
         row.addSpacing(6)
+        self.btn_pause = self._button(
+            "Pause", "pause", self._on_pause,
+            "Keep sending the last picture, without ending the call (Ctrl+Alt+P, even in "
+            "another application). Your microphone stays on.")
+        row.addWidget(self.btn_pause)
         row.addWidget(self.btn_live)
         self._refresh_cameras()
         return card
@@ -1066,7 +1121,13 @@ class MainWindow(QMainWindow):
             "OBS Virtual Camera as the camera there. OBS must be installed, "
             "but does not need to be open.",
         )
-        for switch in (self.sw_virtual_camera, self.sw_show_fps, self.sw_async_swap):
+        self.sw_face_loss_blur = self._switch(
+            "face_loss_blur", "Blur if the face is lost",
+            "Blur the whole Live picture while your face is not replaced: head turned, hand in "
+            "front of it, source photo without a face... Only when Swap faces is on.",
+        )
+        for switch in (self.sw_virtual_camera, self.sw_face_loss_blur, self.sw_show_fps,
+                       self.sw_async_swap):
             layout.addWidget(switch)
         return card
 
@@ -1272,6 +1333,18 @@ class MainWindow(QMainWindow):
         if not value:
             close_mapper_window()
 
+    def _on_swap_model_change(self, _index: int) -> None:
+        from modules.processors.frame import face_swapper
+        precise = self.cb_swap_model.currentData()
+        if precise and not face_swapper.precise_model_present():
+            self.cb_swap_model.setCurrentIndex(0)
+            update_status(_("Put {file} in the models folder first. It can be found at {page}").format(
+                file=face_swapper.PRECISE_MODEL, page=face_swapper.PRECISE_MODEL_PAGE))
+            return
+        modules.globals.precise_swap = precise
+        save_switch_states()
+        self._schedule_preview()
+
     def _on_enhancer_change(self, choice: str) -> None:
         key_map = {
             "None": None,
@@ -1449,6 +1522,7 @@ class MainWindow(QMainWindow):
         self._exporting = exporting
         self.background_card.setEnabled(not exporting)
         self.btn_start.setEnabled(not exporting)
+        self.cb_swap_model.setEnabled(not exporting and _WEBCAM_PREVIEW is None)
 
     def _on_toggle_preview(self) -> None:
         if _PREVIEW is None:
@@ -1459,6 +1533,11 @@ class MainWindow(QMainWindow):
             _PREVIEW.init_for_target()
             _PREVIEW.show()
             _PREVIEW.refresh_frame(0)
+
+    def _on_pause(self) -> None:
+        if _WEBCAM_PREVIEW is not None and not _WEBCAM_PREVIEW.isHidden():
+            _WEBCAM_PREVIEW.toggle_pause()
+            self._show_live_state()
 
     def _on_live(self) -> None:
         if _WEBCAM_PREVIEW is not None:
@@ -1656,8 +1735,10 @@ class _ProcessingWorker(QThread):
         self._shown_fps = 0.0
         self._virtual_camera = VirtualCamera(camera_fps, camera_name, update_status)
         self._async_swapper = None
+        self.paused = threading.Event()
+        self._last_frame = None    # As sent, so without the frame rate
 
-    def _finish(self, temp_frame, processors, active, faces, source_image) -> None:
+    def _finish(self, temp_frame, processors, active, faces, source_image, exposed=False) -> None:
         """Run the processors that follow the swap, then output the frame."""
         for fp in processors:
             if fp.NAME == "DLC.FACE-ENHANCER":
@@ -1685,6 +1766,16 @@ class _ProcessingWorker(QThread):
             # than show the real background.
             return
 
+        if exposed:
+            # Last, so that no processor can bring a part of the face back.
+            from modules.processors.frame.background import _fully_blurred
+            temp_frame = _fully_blurred(temp_frame)
+
+        self._last_frame = temp_frame
+        self._output(temp_frame)
+
+    def _output(self, temp_frame) -> None:
+        """Send a finished frame to the virtual camera and to the preview."""
         # Before the frame rate is drawn: it is only for the preview.
         if modules.globals.virtual_camera:
             self._virtual_camera.send(temp_frame)
@@ -1698,7 +1789,8 @@ class _ProcessingWorker(QThread):
             self._frame_count = 0
             self._prev_time = current_time
 
-        if modules.globals.show_fps:
+        if modules.globals.show_fps and not self.paused.is_set():
+            temp_frame = temp_frame.copy()
             cv2.putText(
                 temp_frame, f"FPS: {self._shown_fps:.1f}", (10, 30),
                 cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 2,
@@ -1748,12 +1840,29 @@ class _ProcessingWorker(QThread):
             except queue.Empty:
                 continue
 
+            if self.paused.is_set():
+                if finishing is not None:
+                    finishing.result()
+                    finishing = None
+                if self._last_frame is not None:
+                    self._output(self._last_frame)
+                # The face will have moved: start again from a new detection.
+                cached_target_face = None
+                cached_many_faces = None
+                det_count = det_interval - 1
+                if self._async_swapper is not None:
+                    self._async_swapper.clear()
+                continue
+
             temp_frame = frame
             if modules.globals.live_mirror:
                 temp_frame = gpu_flip(temp_frame, 1)
             # A copy: switching a processor off mid-frame must not make the
             # loops below skip the next one (which may hide the background).
             active = list(frame_processors)
+            for fp in active:
+                if fp.NAME == "DLC.FACE-SWAPPER":
+                    fp.take_swap_count()    # Count this frame's swaps only
             if finishing is not None and not _can_overlap_stages(active):
                 finishing.result()
                 finishing = None
@@ -1880,12 +1989,18 @@ class _ProcessingWorker(QThread):
                     else:
                         temp_frame = fp.process_frame_v2(temp_frame)
 
+            exposed = (
+                modules.globals.face_loss_blur and _swap_enabled() and modules.globals.opacity > 0
+                and sum(fp.take_swap_count() for fp in active if fp.NAME == "DLC.FACE-SWAPPER")
+                < max(1, len(cached_many_faces or ()))
+            )
+
             # One frame at a time in the second stage: order is kept, and the
             # preview is never more than one frame behind.
             if finishing is not None:
                 finishing.result()
                 finishing = None
-            stage = (temp_frame, remaining, active, cached_faces, source_image)
+            stage = (temp_frame, remaining, active, cached_faces, source_image, exposed)
             if remaining and _can_overlap_stages(active):
                 finishing = finisher.submit(self._finish, *stage)
             else:
@@ -1942,6 +2057,19 @@ class WebcamPreviewWindow(QWidget):
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._tick)
         self._timer.start(poll_ms)
+
+    def is_paused(self) -> bool:
+        worker = getattr(self, "_processing_worker", None)
+        return worker is not None and worker.paused.is_set()
+
+    def toggle_pause(self) -> None:
+        worker = getattr(self, "_processing_worker", None)
+        if worker is None:
+            return    # The camera did not start
+        if worker.paused.is_set():
+            worker.paused.clear()
+        else:
+            worker.paused.set()
 
     def _tick(self) -> None:
         if self._stop_event.is_set():
