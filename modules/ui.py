@@ -901,7 +901,7 @@ class MainWindow(QMainWindow):
         return card
 
     def _build_background_card(self) -> _Card:
-        card = _Card(_("Background"))
+        card = self.background_card = _Card(_("Background"))
         card_layout = layout = card.body
         label = QLabel(_("Replace with"))
         label.setObjectName("muted")
@@ -1432,7 +1432,13 @@ class MainWindow(QMainWindow):
         if path:
             modules.globals.output_path = path
             _RECENT_OUTPUT_DIR = os.path.dirname(path)
-            self._start_cb()
+            # Clicks are handled during the export: switching the background off
+            # halfway would put the real one in the rest of the file.
+            self.background_card.setEnabled(False)
+            try:
+                self._start_cb()
+            finally:
+                self.background_card.setEnabled(True)
 
     def _on_toggle_preview(self) -> None:
         if _PREVIEW is None:

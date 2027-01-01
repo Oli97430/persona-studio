@@ -74,6 +74,23 @@ class MainWindowTest(unittest.TestCase):
         self.assertTrue(self.window.btn_preview.isEnabled())
 
 
+    def test_background_settings_are_locked_during_an_export(self):
+        seen = []
+
+        def export():
+            seen.append(self.window.cb_background.isEnabled())
+            raise RuntimeError("failed")
+
+        self.window._start_cb = export
+        with patch.object(ui, "is_image", lambda _path: True), \
+             patch.object(ui.modules.globals, "output_path", None), \
+             patch.object(ui.QFileDialog, "getSaveFileName", lambda *_: ("out.png", "")), \
+             self.assertRaises(RuntimeError):
+            self.window._select_output_and_start()
+        self.assertEqual(seen, [False])
+        self.assertTrue(self.window.cb_background.isEnabled())    # Even after a failure
+
+
 class ThemeTest(unittest.TestCase):
     def test_every_icon_and_the_logo_can_be_drawn(self):
         for name in theme._ICONS:
