@@ -78,7 +78,11 @@ class MainWindowTest(unittest.TestCase):
         seen = []
 
         def export():
+            # A second start meanwhile must neither run nor unlock the settings.
+            self.window._on_start()
+            self.window._select_output_and_start()
             seen.append(self.window.cb_background.isEnabled())
+            seen.append(self.window.btn_start.isEnabled())
             raise RuntimeError("failed")
 
         self.window._start_cb = export
@@ -87,7 +91,8 @@ class MainWindowTest(unittest.TestCase):
              patch.object(ui.QFileDialog, "getSaveFileName", lambda *_: ("out.png", "")), \
              self.assertRaises(RuntimeError):
             self.window._select_output_and_start()
-        self.assertEqual(seen, [False])
+        self.assertEqual(seen, [False, False])
+        self.assertTrue(self.window.btn_start.isEnabled())
         self.assertTrue(self.window.cb_background.isEnabled())    # Even after a failure
 
 

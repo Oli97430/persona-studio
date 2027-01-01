@@ -579,6 +579,7 @@ class MainWindow(QMainWindow):
         self.sourceFaceMissing.connect(self._on_source_face_missing)
         load_switch_states()
         self._start_cb = start_cb
+        self._exporting = False
         self._destroy_cb = destroy_cb
 
         self.setWindowTitle(f"{modules.metadata.name} {modules.metadata.version}")
@@ -1395,6 +1396,8 @@ class MainWindow(QMainWindow):
         self._schedule_preview()
 
     def _on_start(self) -> None:
+        if self._exporting:
+            return
         if _MAPPER is not None and _MAPPER.isVisible():
             update_status("Please complete pop-up or close it.")
             return
@@ -1415,6 +1418,8 @@ class MainWindow(QMainWindow):
 
     def _select_output_and_start(self) -> None:
         global _RECENT_OUTPUT_DIR
+        if self._exporting:
+            return    # A second export would unlock the settings of the first
         if is_image(modules.globals.target_path):
             path, _f = QFileDialog.getSaveFileName(
                 self, _("save image output file"),
@@ -1434,11 +1439,16 @@ class MainWindow(QMainWindow):
             _RECENT_OUTPUT_DIR = os.path.dirname(path)
             # Clicks are handled during the export: switching the background off
             # halfway would put the real one in the rest of the file.
-            self.background_card.setEnabled(False)
+            self._lock_for_export(True)
             try:
                 self._start_cb()
             finally:
-                self.background_card.setEnabled(True)
+                self._lock_for_export(False)
+
+    def _lock_for_export(self, exporting: bool) -> None:
+        self._exporting = exporting
+        self.background_card.setEnabled(not exporting)
+        self.btn_start.setEnabled(not exporting)
 
     def _on_toggle_preview(self) -> None:
         if _PREVIEW is None:
